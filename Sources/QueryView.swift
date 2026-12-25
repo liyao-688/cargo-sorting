@@ -24,7 +24,7 @@ struct QueryView: View {
                             Image(systemName: speech.isListening ? "waveform.circle.fill" : "mic.circle.fill")
                                 .font(.system(size: 84))
                                 .foregroundColor(speech.isListening ? .red : .orange)
-                            Text(speech.isListening ? "正在聆听…再点一下结束" : "点一下，说菜名或档口名")
+                            Text(speech.isListening ? "正在聆听…说完自动查询" : "点一下，说菜名或档口名")
                                 .font(.subheadline)
                                 .foregroundColor(.secondary)
                         }
@@ -56,6 +56,12 @@ struct QueryView: View {
 
                     if let r = result {
                         resultCard(r)
+                        if !speech.lastSpokenText.isEmpty {
+                            Button { speech.replay() } label: {
+                                Label("再听一遍", systemImage: "speaker.waveform.fill")
+                            }
+                            .buttonStyle(.bordered)
+                        }
                     }
 
                     Text("语音识别与播报全程在手机本地完成，不联网。\n说菜名（如“白菜”）查各档口分配；说档口名（如“冰2”）查当日菜品；说“今天合计”查总量。\n首次使用请允许麦克风和语音识别权限；若提示不支持离线识别，请到 设置→通用→键盘 开启“听写”。")
@@ -135,7 +141,7 @@ struct QueryView: View {
             speech.stopListening()
         } else {
             result = nil
-            speech.startListening()
+            speech.startListening(contextual: store.allItems + store.allStalls)
         }
     }
 
