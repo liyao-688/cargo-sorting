@@ -15,6 +15,7 @@ struct EntryView: View {
     @State private var pending: SortingStore.ImportPayload? = nil
     @State private var showConfirm = false
     @State private var importMsg: String? = nil
+    @State private var importing = false
 
     private var day: String { SortingStore.dayKey(of: date) }
 
@@ -91,6 +92,7 @@ struct EntryView: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { showImporter = true } label: { Image(systemName: "square.and.arrow.down") }
+                        .disabled(importing)
                 }
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button { copyYesterday() } label: { Image(systemName: "doc.on.doc") }
@@ -118,19 +120,14 @@ struct EntryView: View {
                 Button("好", role: .cancel) {}
             }
             .fileImporter(isPresented: $showImporter,
-                          allowedContentTypes: [.json, .commaSeparatedText, .text],
+                          allowedContentTypes: [.json, .commaSeparatedText, .text,
+                                                UTType(filenameExtension: "xls") ?? .data,
+                                                UTType(filenameExtension: "xlsx") ?? .data],
                           allowsMultipleSelection: false) { result in
                 switch result {
                 case .success(let urls):
                     guard let url = urls.first else { return }
-                    let ok = url.startAccessingSecurityScopedResource()
-                    defer { if ok { url.stopAccessingSecurityScopedResource() } }
-                    do {
-                        let data = try Data(contentsOf: url)
-                        try handleImport(data: data, fileName: url.lastPathComponent)
-                    } catch {
-                        importMsg = "导入失败：文件格式无法识别。支持 .json、.csv 或制表符/逗号分隔的文本；老版 .xls 请先在 WPS 另存为 CSV 后再导入。"
-                    }
+                    startImport(url: url)
                 case .failure:
                     importMsg = "导入失败：无法读取所选文件。"
                 }
@@ -139,25 +136,89 @@ struct EntryView: View {
                                                    set: { if !$0 { importMsg = nil } })) {
                 Button("好", role: .cancel) {}
             } message: { Text(importMsg ?? "") }
+            .overlay {
+                if importing {
+                    ZStack {
+                        Color.black.opacity(0.12).ignoresSafeArea()
+                        VStack(spacing: 12) {
+                            ProgressView()
+                            Text("正在解析表格…")
+                                .font(.subheadline)
+                        }
+                        .padding(24)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                }
+            }
         }
         .navigationViewStyle(.stack)
     }
 
     // MARK: - 导入处理
 
-    private func handleImport(data: Data, fileName: String) throws {
+    /// 文件导入：读取与解析全部在后台线程执行，界面只显示进度，不卡顿
+    private func startImport(url: URL) {
+        importing = true
+        let stalls = store.allStalls
+        let fallback = day
+        Task.detached(priority: .userInitiated) {
+            let outcome: Result<SortingStore.ImportPayload?, Error>
+            do {
+                let ok = url.startAccessingSecurityScopedResource()
+                defer { if ok { url.stopAccessingSecurityScopedResource() } }
+                let data = try Data(contentsOf: url)
+                let payload = try Self.parsePayload(data: data,
+                                                    fileName: url.lastPathComponent,
+                                                    stallNames: stalls,
+                                                    fallbackDate: fallback)
+                outcome = .success(payload)
+            } catch {
+                outcome = .failure(error)
+            }
+            await MainActor.run {
+                importing = false
+                switch outcome {
+                case .success(let payload):
+                    if let payload = payload {
+                        pending = payload
+                        showConfirm = true
+                    } else {
+                        importMsg = "没有识别到有效表格内容，请确认每行菜品在最前、后面是各档口数量。"
+                    }
+                case .failure(let error):
+                    if let xlsError = error as? XlsReader.XlsError {
+                        importMsg = "导入失败：\(xlsError.errorDescription ?? "无法解析该 .xls 文件")。可在 WPS/Excel 另存为 CSV 后再导入。"
+                    } else if let xlsxError = error as? XlsxReader.XlsxError {
+                        importMsg = "导入失败：\(xlsxError.errorDescription ?? "无法解析该 .xlsx 文件")。可在 WPS/Excel 另存为 CSV 后再导入。"
+                    } else {
+                        importMsg = "导入失败：文件格式无法识别。支持 .xls、.xlsx、.json、.csv 或制表符/逗号分隔的文本。"
+                    }
+                }
+            }
+        }
+    }
+
+    /// 后台执行：文件数据 → 导入载荷（json / xls / csv / 文本）
+    nonisolated private static func parsePayload(data: Data, fileName: String,
+                                               stallNames: [String],
+                                               fallbackDate: String) throws -> SortingStore.ImportPayload? {
         let ext = (fileName as NSString).pathExtension.lowercased()
         if ext == "json" {
-            let payload = try JSONDecoder().decode(SortingStore.ImportPayload.self, from: data)
-            pending = payload
-            showConfirm = true
-            return
+            return try JSONDecoder().decode(SortingStore.ImportPayload.self, from: data)
         }
-        // csv / txt：按文本解析
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw ImportError.decode
+        if ext == "xlsx" || XlsxReader.isZipFile(data) {
+            let matrix = try XlsxReader.matrix(from: data)
+            return TableParser.parse(matrix: matrix, stallNames: stallNames, fallbackDate: fallbackDate)
         }
-        handleText(text)
+        if ext == "xls" || XlsReader.isOleFile(data) {
+            let matrix = try XlsReader.matrix(from: data)
+            return TableParser.parse(matrix: matrix, stallNames: stallNames, fallbackDate: fallbackDate)
+        }
+        // csv / txt：UTF-8 优先，中文 GBK/GB18030 回退
+        let decoded = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .gb18030)
+        guard let text = decoded else { throw ImportError.decode }
+        let matrix = TableParser.matrix(from: text)
+        return TableParser.parse(matrix: matrix, stallNames: stallNames, fallbackDate: fallbackDate)
     }
 
     private func handleText(_ text: String) {
