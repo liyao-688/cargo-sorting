@@ -61,6 +61,8 @@ final class SortingStore: ObservableObject {
 
     static func dayKey(of date: Date) -> String { dayFormatter.string(from: date) }
 
+    static func date(fromKey key: String) -> Date? { dayFormatter.date(from: key) }
+
     var allItems: [String] { BaseData.items + extraItems }
     var allStalls: [String] { BaseData.stalls + extraStalls }
 
@@ -130,6 +132,29 @@ final class SortingStore: ObservableObject {
         days[to] = days[from] ?? []
     }
 
+    // MARK: - 导入当日表
+
+    struct ImportPayload: Codable {
+        var date: String
+        var cells: [Cell]
+    }
+
+    /// 用转换工具生成的 json 覆盖导入某一天的数据，自动收录新菜品/新档口
+    func importDay(_ payload: ImportPayload) -> Int {
+        var list: [Cell] = []
+        for c in payload.cells {
+            let item = c.item.trimmingCharacters(in: .whitespaces)
+            let stall = c.stall.trimmingCharacters(in: .whitespaces)
+            guard !item.isEmpty, !stall.isEmpty else { continue }
+            if !allItems.contains(item) { extraItems.append(item) }
+            if !allStalls.contains(stall) { extraStalls.append(stall) }
+            list.append(Cell(item: item, stall: stall, qty: c.qty,
+                             note: c.note.trimmingCharacters(in: .whitespaces)))
+        }
+        days[payload.date] = list
+        return list.count
+    }
+
     func addItem(_ name: String) {
         let t = name.trimmingCharacters(in: .whitespaces)
         if !t.isEmpty && !allItems.contains(t) { extraItems.append(t) }
@@ -144,16 +169,59 @@ final class SortingStore: ObservableObject {
 
     static func normalizeQuery(_ raw: String) -> String {
         var s = raw.lowercased()
-        let fillers = ["请问", "帮我查一下", "帮我查", "查一下", "查询", "查", "多少斤", "多少", "几斤",
-                       "一共", "都分给谁", "分给谁", "要什么", "有哪些", "哪些", "今天", "今日", "当日",
-                       "的", "了", "吗", "呢", "啊"]
+        let fillers = ["请问一下", "帮我查一下", "帮我查", "说一下", "播报一下", "念一下", "告诉我",
+                       "查一下", "查询", "看下", "看看", "一下", "请问", "查", "多少斤两", "多少斤",
+                       "多少个", "多少", "几斤", "几样", "一共", "分别", "都分给谁", "分给谁", "要什么",
+                       "有哪些", "哪些", "今天的", "今天", "今日", "当日", "现在", "那个", "这个", "这",
+                       "给我", "哪里", "哪儿", "在哪个", "谁", "啥", "什么", "的", "了", "吗", "呢", "啊", "呀", "吧"]
         for f in fillers { s = s.replacingOccurrences(of: f, with: "") }
         let remove = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
         return s.components(separatedBy: remove).joined()
     }
 
+    /// 把查询里的中文数字转成阿拉伯数字（冰二→冰2、举十一→举11），支持到 99
+    static func cnDigits(_ s: String) -> String {
+        let map: [Character: Int] = ["零":0,"一":1,"二":2,"两":2,"三":3,"四":4,
+                                     "五":5,"六":6,"七":7,"八":8,"九":9]
+        var out = ""
+        var i = s.startIndex
+        while i < s.endIndex {
+            let ch = s[i]
+            if map[ch] != nil || ch == "十" {
+                var j = i
+                var run = ""
+                while j < s.endIndex, map[s[j]] != nil || s[j] == "十" {
+                    run.append(s[j]); j = s.index(after: j)
+                }
+                out += String(parseCN(run, map: map))
+                i = j
+            } else {
+                out.append(ch)
+                i = s.index(after: i)
+            }
+        }
+        return out
+    }
+
+    private static func parseCN(_ run: String, map: [Character: Int]) -> Int {
+        var total = 0, cur = 0
+        for ch in run {
+            if ch == "十" { total += (cur == 0 ? 1 : cur) * 10; cur = 0 }
+            else if let d = map[ch] { cur = d }
+        }
+        return total + cur
+    }
+
     func search(_ raw: String, day: String) -> QueryResult {
         let q = Self.normalizeQuery(raw)
+        let r = lookup(q, raw: raw, day: day)
+        if r.kind != .none { return r }
+        let q2 = Self.cnDigits(q)
+        if q2 != q { return lookup(q2, raw: raw, day: day) }
+        return r
+    }
+
+    private func lookup(_ q: String, raw: String, day: String) -> QueryResult {
         if q.isEmpty {
             if raw.contains("合计") || raw.contains("总") || raw.contains("今天") || raw.contains("当日") {
                 return QueryResult(kind: .dayTotal, title: "当日合计", rows: [], total: dayTotal(day))
