@@ -1,6 +1,7 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// 每日录入：按菜品或按档口填写数量（斤）与备注，支持复制昨日、新增菜品/档口
+/// 每日录入：按菜品或按档口填写数量（斤）与备注，支持复制昨日、新增菜品/档口、导入文档与粘贴表格文字
 struct EntryView: View {
     @EnvironmentObject var store: SortingStore
     @State private var date = Date()
@@ -9,6 +10,11 @@ struct EntryView: View {
     @State private var showAdd = false
     @State private var copiedMsg = false
     @State private var noPrevMsg = false
+    @State private var showImporter = false
+    @State private var showPaste = false
+    @State private var pending: SortingStore.ImportPayload? = nil
+    @State private var showConfirm = false
+    @State private var importMsg: String? = nil
 
     private var day: String { SortingStore.dayKey(of: date) }
 
@@ -32,6 +38,14 @@ struct EntryView: View {
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
+                .padding(.bottom, 6)
+
+                Button {
+                    showPaste = true
+                } label: {
+                    Label("粘贴表格文字录入", systemImage: "clipboard.fill")
+                        .font(.subheadline)
+                }
                 .padding(.bottom, 6)
 
                 List {
@@ -75,6 +89,9 @@ struct EntryView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { showAdd = true } label: { Image(systemName: "plus") }
                 }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { showImporter = true } label: { Image(systemName: "square.and.arrow.down") }
+                }
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button { copyYesterday() } label: { Image(systemName: "doc.on.doc") }
                 }
@@ -82,14 +99,85 @@ struct EntryView: View {
             .sheet(isPresented: $showAdd) {
                 AddNameView(isItem: mode == 0)
             }
+            .sheet(isPresented: $showPaste) {
+                PasteImportView { text in
+                    handleText(text)
+                }
+            }
+            .sheet(isPresented: $showConfirm) {
+                if let payload = pending {
+                    ImportConfirmView(payload: payload) {
+                        confirmImport()
+                    }
+                }
+            }
             .alert("已复制最近一天的数据", isPresented: $copiedMsg) {
                 Button("好", role: .cancel) {}
             }
             .alert("没有更早的数据可复制", isPresented: $noPrevMsg) {
                 Button("好", role: .cancel) {}
             }
+            .fileImporter(isPresented: $showImporter,
+                          allowedContentTypes: [.json, .commaSeparatedText, .text],
+                          allowsMultipleSelection: false) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    let ok = url.startAccessingSecurityScopedResource()
+                    defer { if ok { url.stopAccessingSecurityScopedResource() } }
+                    do {
+                        let data = try Data(contentsOf: url)
+                        try handleImport(data: data, fileName: url.lastPathComponent)
+                    } catch {
+                        importMsg = "导入失败：文件格式无法识别。支持 .json、.csv 或制表符/逗号分隔的文本；老版 .xls 请先在 WPS 另存为 CSV 后再导入。"
+                    }
+                case .failure:
+                    importMsg = "导入失败：无法读取所选文件。"
+                }
+            }
+            .alert("导入结果", isPresented: Binding(get: { importMsg != nil },
+                                                   set: { if !$0 { importMsg = nil } })) {
+                Button("好", role: .cancel) {}
+            } message: { Text(importMsg ?? "") }
         }
         .navigationViewStyle(.stack)
+    }
+
+    // MARK: - 导入处理
+
+    private func handleImport(data: Data, fileName: String) throws {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        if ext == "json" {
+            let payload = try JSONDecoder().decode(SortingStore.ImportPayload.self, from: data)
+            pending = payload
+            showConfirm = true
+            return
+        }
+        // csv / txt：按文本解析
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw ImportError.decode
+        }
+        handleText(text)
+    }
+
+    private func handleText(_ text: String) {
+        let matrix = TableParser.matrix(from: text)
+        guard let payload = TableParser.parse(matrix: matrix,
+                                              stallNames: store.allStalls,
+                                              fallbackDate: day) else {
+            importMsg = "没有识别到有效表格内容，请确认每行菜品在最前、后面是各档口数量。"
+            return
+        }
+        pending = payload
+        showConfirm = true
+    }
+
+    private func confirmImport() {
+        guard let payload = pending else { return }
+        let n = store.importDay(payload)
+        if let d = SortingStore.date(fromKey: payload.date) { date = d }
+        pending = nil
+        importMsg = "导入成功：\(payload.date)，共 \(n) 条，已切换到该日期。"
     }
 
     private func copyYesterday() {
@@ -99,6 +187,88 @@ struct EntryView: View {
         } else {
             noPrevMsg = true
         }
+    }
+}
+
+private enum ImportError: Error { case decode }
+
+/// 粘贴表格文字录入
+struct PasteImportView: View {
+    @Environment(\.dismiss) private var dismiss
+    let onSubmit: (String) -> Void
+    @State private var text = ""
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Text("把表格里的内容粘贴到下方（每行一条，菜品在最前，后面是各档口数量）；也可直接粘贴 CSV 文本。")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                TextEditor(text: $text)
+                    .frame(minHeight: 220)
+            }
+            .navigationTitle("粘贴表格文字")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("下一步") {
+                        onSubmit(text)
+                        dismiss()
+                    }
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}
+
+/// 导入预览确认
+struct ImportConfirmView: View {
+    @Environment(\.dismiss) private var dismiss
+    let payload: SortingStore.ImportPayload
+    let onConfirm: () -> Void
+
+    private var itemCount: Int { Set(payload.cells.map { $0.item }).count }
+    private var stallCount: Int { Set(payload.cells.map { $0.stall }).count }
+    private var totalQty: Double { payload.cells.reduce(0) { $0 + $1.qty } }
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("本次识别")) {
+                    row("日期", payload.date)
+                    row("菜品", "\(itemCount) 种")
+                    row("档口", "\(stallCount) 个")
+                    row("条目", "\(payload.cells.count) 条")
+                    row("合计", fmtQty(totalQty) + " 斤")
+                }
+                Section {
+                    Text("确认后将覆盖该日期已有数据。未识别到的新菜品/新档口会自动收录。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .navigationTitle("导入确认")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("确认导入") {
+                        dismiss()
+                        onConfirm()
+                    }
+                }
+            }
+        }
+    }
+
+    private func row(_ k: String, _ v: String) -> some View {
+        HStack { Text(k); Spacer(); Text(v).foregroundColor(.orange) }
     }
 }
 
