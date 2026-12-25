@@ -1,0 +1,42 @@
+name: CargoSorting
+options:
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  CargoSorting:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.cargosorting.app
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: 货到分拣
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSMicrophoneUsageDescription: 需要使用麦克风听取您说出的货名，用于离线语音查询。
+        NSSpeechRecognitionUsageDescription: 需要语音识别将您说的货名转为文字，识别全程在手机本地完成，不联网。
+schemes:
+  CargoSorting:
+    build:
+      targets:
+        CargoSorting: all
+    run:
+      config: Release
+    archive:
+      config: Release
