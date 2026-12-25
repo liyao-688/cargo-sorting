@@ -1,0 +1,16 @@
+# 编译产物
+build/
+dd/
+DerivedData/
+Payload/
+*.ipa
+
+# Xcode 工程用户状态
+*.xcuserdata/
+*.xcshareddata/
+*.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+
+# 系统/临时文件
+.DS_Store
+*.swp
+*.bak
