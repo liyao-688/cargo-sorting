@@ -316,39 +316,39 @@ private struct BiffBook {
             k += 1
         }
 
-        // ---- 选第一个可见工作表 ----
-        let chosen = sheets.first(where: { $0.kind == 0 && $0.visible })
-            ?? sheets.first(where: { $0.kind == 0 })
-        var startIndex = -1
-        if let c = chosen, let idx = recs.firstIndex(where: { $0.header == c.header && $0.id == 0x0809 }) {
-            startIndex = idx
-        } else {
-            // 兜底：扫描第一个工作表 BOF（dt = 0x0010）
-            for (idx, r) in recs.enumerated() where r.id == 0x0809 && r.len >= 4 {
-                if u16(r.off + 2) == 0x0010 { startIndex = idx; break }
+        // ---- 收集全部工作表的起始记录（按工作簿目录顺序）----
+        var sheetStarts: [(idx: Int, visible: Bool)] = []
+        for s in sheets where s.kind == 0 {
+            if let idx = recs.firstIndex(where: { $0.header == s.header && $0.id == 0x0809 }) {
+                sheetStarts.append((idx, s.visible))
             }
         }
-        guard startIndex >= 0 else { throw XlsReader.XlsError.noWorkbook }
-
-        // ---- 第二遍：工作表区，收集单元格 ----
-        var cells: [Int: [Int: String]] = [:]
-        var maxRow = -1, maxCol = -1
-        var pendingFormula: (row: Int, col: Int)? = nil
-
-        func put(_ row: Int, _ col: Int, _ text: String) {
-            guard row >= 0 && row < 65536 && col >= 0 && col < 256, !text.isEmpty else { return }
-            cells[row, default: [:]][col] = text
-            if row > maxRow { maxRow = row }
-            if col > maxCol { maxCol = col }
+        if sheetStarts.isEmpty {
+            // 兜底：扫描所有工作表 BOF（dt = 0x0010）
+            for (idx, r) in recs.enumerated() where r.id == 0x0809 && r.len >= 4 {
+                if u16(r.off + 2) == 0x0010 { sheetStarts.append((idx, true)) }
+            }
         }
+        guard !sheetStarts.isEmpty else { throw XlsReader.XlsError.noWorkbook }
 
-        k = startIndex
-        while k < recs.count {
-            let r = recs[k]
-            switch r.id {
-            case 0x000A: // EOF：工作表结束
-                k = recs.count
-                continue
+        // ---- 第二遍：逐表收集单元格；自动跳过空表，选第一个有数据的可见表 ----
+        func collectSheet(from startIndex: Int) throws -> [[String]] {
+            var cells: [Int: [Int: String]] = [:]
+            var maxRow = -1, maxCol = -1
+            var pendingFormula: (row: Int, col: Int)? = nil
+
+            func put(_ row: Int, _ col: Int, _ text: String) {
+                guard row >= 0 && row < 65536 && col >= 0 && col < 256, !text.isEmpty else { return }
+                cells[row, default: [:]][col] = text
+                if row > maxRow { maxRow = row }
+                if col > maxCol { maxCol = col }
+            }
+
+            var k = startIndex
+            while k < recs.count {
+                let r = recs[k]
+                if r.id == 0x000A { break } // EOF：本工作表结束
+                switch r.id {
             case 0x00FD: // LabelSST
                 if r.len >= 10 {
                     let idx = Int(u32(r.off + 6))
@@ -405,21 +405,33 @@ private struct BiffBook {
                 }
             default:
                 break
+                }
+                k += 1
             }
-            k += 1
+
+            guard maxRow >= 0 && maxCol >= 0 else { return [] }
+            guard (maxRow + 1) * (maxCol + 1) <= 4_000_000 else { throw XlsReader.XlsError.corrupt }
+            var matrix: [[String]] = []
+            matrix.reserveCapacity(maxRow + 1)
+            for row in 0...maxRow {
+                let line = cells[row] ?? [:]
+                var arr = [String](repeating: "", count: maxCol + 1)
+                for (col, text) in line { arr[col] = text }
+                matrix.append(arr)
+            }
+            return matrix
         }
 
-        guard maxRow >= 0 && maxCol >= 0 else { return [] }
-        guard (maxRow + 1) * (maxCol + 1) <= 4_000_000 else { throw XlsReader.XlsError.corrupt }
-        var matrix: [[String]] = []
-        matrix.reserveCapacity(maxRow + 1)
-        for row in 0...maxRow {
-            let line = cells[row] ?? [:]
-            var arr = [String](repeating: "", count: maxCol + 1)
-            for (col, text) in line { arr[col] = text }
-            matrix.append(arr)
+        var fallback: [[String]] = []
+        for s in sheetStarts {
+            let m = try collectSheet(from: s.idx)
+            let nonEmpty = m.contains { row in row.contains { !$0.trimmingCharacters(in: .whitespaces).isEmpty } }
+            if nonEmpty {
+                if s.visible { return m }
+                if fallback.isEmpty { fallback = m }
+            }
         }
-        return matrix
+        return fallback
     }
 
     /// 读一个 XLUnicodeString（cch + flags + 字符），BIFF5 为纯字节串

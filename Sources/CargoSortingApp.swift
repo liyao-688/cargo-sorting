@@ -22,6 +22,8 @@ struct RootView: View {
                 .tabItem { Label("语音查询", systemImage: "mic.fill") }
             StatsView()
                 .tabItem { Label("统计", systemImage: "chart.bar.fill") }
+            AnalysisView()
+                .tabItem { Label("分析", systemImage: "chart.line.uptrend.xyaxis") }
         }
     }
 }

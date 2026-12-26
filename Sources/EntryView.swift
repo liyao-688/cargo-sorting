@@ -88,14 +88,14 @@ struct EntryView: View {
             .searchable(text: $search, prompt: mode == 0 ? "搜索菜品" : "搜索档口")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button { showAdd = true } label: { Image(systemName: "plus") }
+                    Button { showAdd = true } label: { Label("新增", systemImage: "plus") }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button { showImporter = true } label: { Image(systemName: "square.and.arrow.down") }
+                    Button { showImporter = true } label: { Label("导入", systemImage: "square.and.arrow.down") }
                         .disabled(importing)
                 }
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button { copyYesterday() } label: { Image(systemName: "doc.on.doc") }
+                    Button { copyYesterday() } label: { Label("复制昨日", systemImage: "doc.on.doc") }
                 }
             }
             .sheet(isPresented: $showAdd) {
@@ -289,12 +289,23 @@ struct PasteImportView: View {
 /// 导入预览确认
 struct ImportConfirmView: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject var store: SortingStore
     let payload: SortingStore.ImportPayload
     let onConfirm: () -> Void
 
     private var itemCount: Int { Set(payload.cells.map { $0.item }).count }
     private var stallCount: Int { Set(payload.cells.map { $0.stall }).count }
     private var totalQty: Double { payload.cells.reduce(0) { $0 + $1.qty } }
+    private var newStalls: [String] {
+        let known = Set(store.allStalls)
+        var seen = Set<String>()
+        var out: [String] = []
+        for c in payload.cells where !known.contains(c.stall) && !seen.contains(c.stall) {
+            seen.insert(c.stall)
+            out.append(c.stall)
+        }
+        return out
+    }
 
     var body: some View {
         NavigationView {
@@ -305,6 +316,12 @@ struct ImportConfirmView: View {
                     row("档口", "\(stallCount) 个")
                     row("条目", "\(payload.cells.count) 条")
                     row("合计", fmtQty(totalQty) + " 斤")
+                }
+                if !newStalls.isEmpty {
+                    Section(header: Text("将自动新增档口（\(newStalls.count) 个）")) {
+                        Text(newStalls.joined(separator: "、"))
+                            .font(.footnote)
+                    }
                 }
                 Section {
                     Text("确认后将覆盖该日期已有数据。未识别到的新菜品/新档口会自动收录。")

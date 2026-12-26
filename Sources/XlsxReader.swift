@@ -32,18 +32,32 @@ enum XlsxReader {
         if let rd = try? zip.file("xl/_rels/workbook.xml.rels") {
             rels = (try? RelsParser.parse(rd)) ?? [:]
         }
-        let chosen = sheets.first(where: { $0.state == nil || $0.state == "visible" }) ?? sheets[0]
-        var path = "xl/worksheets/sheet1.xml"
-        if let rid = chosen.rid, let t = rels[rid] {
-            path = t.hasPrefix("/") ? String(t.dropFirst()) : "xl/" + t
+        // 可见表优先、隐藏表兜底；自动跳过空表，选第一个有数据的工作表
+        let isVisible: (SheetInfo) -> Bool = { $0.state == nil || $0.state == "visible" }
+        let ordered = sheets.filter(isVisible) + sheets.filter { !isVisible($0) }
+        var shared: [String]? = nil
+        var fallback: [[String]] = []
+        for s in ordered {
+            var path = "xl/worksheets/sheet1.xml"
+            if let rid = s.rid, let t = rels[rid] {
+                path = t.hasPrefix("/") ? String(t.dropFirst()) : "xl/" + t
+            }
+            guard let sheetData = try? zip.file(path) else { continue }
+            if shared == nil {
+                if let sd = try? zip.file("xl/sharedStrings.xml") {
+                    shared = (try? SharedStringsParser.parse(sd)) ?? []
+                } else {
+                    shared = []
+                }
+            }
+            let m = (try? SheetParser.parse(sheetData, shared: shared ?? [])) ?? []
+            let nonEmpty = m.contains { row in row.contains { !$0.trimmingCharacters(in: .whitespaces).isEmpty } }
+            if nonEmpty {
+                if isVisible(s) { return m }
+                if fallback.isEmpty { fallback = m }
+            }
         }
-        let sheetData = try zip.file(path)
-
-        var shared: [String] = []
-        if let sd = try? zip.file("xl/sharedStrings.xml") {
-            shared = try SharedStringsParser.parse(sd)
-        }
-        return try SheetParser.parse(sheetData, shared: shared)
+        return fallback
     }
 
     /// 数字 → 干净字符串：65.0 → "65"，18.5 → "18.5"
