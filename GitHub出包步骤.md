@@ -4,7 +4,7 @@
 
 ## 一、准备
 - 一个 GitHub 账号（免费）：https://github.com
-- 把 `货到分拣App源码-v1.4.zip` 解压到电脑上，里面是全部工程文件。
+- 把 `货到分拣App源码-v1.5.zip` 解压到电脑上，里面是全部工程文件。
 
 ## 二、上传源码到 GitHub（二选一）
 
@@ -23,13 +23,16 @@
 ```bash
 git init
 git add .
-git commit -m "货到分拣 v1.4"
+git commit -m "货到分拣 v1.5"
 git branch -M main
 git remote add origin https://github.com/<你的账号>/<仓库名>.git
 git push -u origin main
 ```
 
 ## 三、等待云端编译
+
+> 推荐用 Codemagic（https://codemagic.io）：登录后 Add application 选本仓库，它会自动识别根目录 `codemagic.yaml`，点 Start new build 选 main 分支即可，约 2 分钟出 IPA，在构建页 Artifacts 下载 `CargoSorting.ipa`。GitHub Actions 作为备用（偶尔因 macOS 编译机排队超时失败，与代码无关）。
+
 1. 推送后进入仓库顶部 **Actions** 标签页，会看到 “Build iOS IPA” 正在运行（绿色勾表示成功，红色叉表示失败）。
 2. 首次若 Actions 没自动触发：打开 **Actions → Build iOS IPA → Run workflow** 手动跑一次。
 3. 编译约 3–6 分钟。
