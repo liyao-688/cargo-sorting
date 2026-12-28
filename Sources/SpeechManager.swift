@@ -6,11 +6,12 @@ import Combine
 /// 离线语音管理器：
 /// - 识别使用 SFSpeechRecognizer 并强制 requiresOnDeviceRecognition = true，全程本机完成，不联网
 /// - 载入全部菜品/档口名作为识别词表（去重全量传入），提升专有名词准确率
-/// - 说完约 1.2 秒静音自动结束并查询，也可再点一下立即结束；最长聆听 15 秒兜底
-/// - 播报使用 AVSpeechSynthesizer 系统中文语音，同样离线；保留上次播报内容以便重播
-final class SpeechManager: ObservableObject {
+/// - 微信式按住说话：按下开始聆听，松开立即结束并查询；最长聆听 15 秒兜底
+/// - 播报使用 AVSpeechSynthesizer 系统中文语音，同样离线；播报中可随时停止；保留上次播报内容以便重播
+final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published var transcript: String = ""
     @Published var isListening: Bool = false
+    @Published var isSpeaking: Bool = false
     @Published var errorMessage: String? = nil
     /// 最近一次播报的文字，供“再听一遍”
     @Published var lastSpokenText: String = ""
@@ -20,8 +21,14 @@ final class SpeechManager: ObservableObject {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private let synthesizer = AVSpeechSynthesizer()
-    private var silenceTimer: Timer?
     private var maxTimer: Timer?
+    /// 按住说话：松开后即使权限回调才到达，也不再启动聆听
+    private var wantsListening = false
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
 
     // MARK: - 开始 / 停止聆听
 
@@ -30,6 +37,7 @@ final class SpeechManager: ObservableObject {
         guard !isListening, request == nil else { return }
         errorMessage = nil
         transcript = ""
+        wantsListening = true
 
         guard let recognizer = recognizer, recognizer.isAvailable else {
             errorMessage = "语音识别暂不可用。请到 设置→通用→键盘 开启“听写”，稍后再试。"
@@ -60,7 +68,7 @@ final class SpeechManager: ObservableObject {
     }
 
     private func beginSession(contextual: [String]) {
-        guard request == nil else { return }
+        guard wantsListening, request == nil else { return }
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playAndRecord, mode: .default,
@@ -107,11 +115,6 @@ final class SpeechManager: ObservableObject {
             DispatchQueue.main.async {
                 if let result = result {
                     self.transcript = result.bestTranscription.formattedString
-                    // 听到内容后，1.2 秒没新内容就自动结束并查询
-                    self.silenceTimer?.invalidate()
-                    self.silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { _ in
-                        self.stopListening()
-                    }
                 }
                 if error != nil || (result?.isFinal ?? false) {
                     self.stopListening()
@@ -121,7 +124,7 @@ final class SpeechManager: ObservableObject {
     }
 
     func stopListening() {
-        silenceTimer?.invalidate(); silenceTimer = nil
+        wantsListening = false
         maxTimer?.invalidate(); maxTimer = nil
         if audioEngine.isRunning {
             audioEngine.stop()
@@ -154,5 +157,25 @@ final class SpeechManager: ObservableObject {
     func replay() {
         guard !lastSpokenText.isEmpty else { return }
         speak(lastSpokenText)
+    }
+
+    /// 随时停止播报
+    func stopSpeaking() {
+        synthesizer.stopSpeaking(at: .immediate)
+        isSpeaking = false
+    }
+
+    // MARK: - AVSpeechSynthesizerDelegate
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { self.isSpeaking = true }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { self.isSpeaking = false }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { self.isSpeaking = false }
     }
 }
