@@ -4,6 +4,7 @@ import SwiftUI
 struct StatsView: View {
     @EnvironmentObject var store: SortingStore
     @State private var date = Date()
+    @State private var showClearConfirm = false
 
     private var day: String { SortingStore.dayKey(of: date) }
 
@@ -57,9 +58,25 @@ struct StatsView: View {
                         }
                     }
                 }
+                Section {
+                    Button(role: .destructive) {
+                        showClearConfirm = true
+                    } label: {
+                        Label("一键清除当日数据", systemImage: "trash")
+                    }
+                    .disabled(store.cells(on: day).isEmpty)
+                } footer: {
+                    Text("清除后不可恢复，请谨慎操作。")
+                }
             }
             .navigationTitle("统计")
             .navigationBarTitleDisplayMode(.inline)
+            .alert("清除当日数据", isPresented: $showClearConfirm) {
+                Button("清除", role: .destructive) { store.clearDay(day) }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将删除 \(day) 的全部记录，此操作不可恢复。确定清除吗？")
+            }
         }
         .navigationViewStyle(.stack)
     }

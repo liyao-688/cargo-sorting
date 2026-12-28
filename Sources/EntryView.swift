@@ -41,14 +41,6 @@ struct EntryView: View {
                 .padding(.horizontal)
                 .padding(.bottom, 6)
 
-                Button {
-                    showPaste = true
-                } label: {
-                    Label("粘贴表格文字录入", systemImage: "clipboard.fill")
-                        .font(.subheadline)
-                }
-                .padding(.bottom, 6)
-
                 List {
                     if mode == 0 {
                         ForEach(filteredItems, id: \.self) { item in
@@ -83,28 +75,20 @@ struct EntryView: View {
                     }
                 }
             }
-            .navigationTitle("每日录入")
+            .navigationTitle("目录")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $search, prompt: mode == 0 ? "搜索菜品" : "搜索档口")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { showAdd = true } label: { Label("新增", systemImage: "plus") }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button { showImporter = true } label: { Label("导入", systemImage: "square.and.arrow.down") }
-                        .disabled(importing)
-                }
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button { copyYesterday() } label: { Label("复制昨日", systemImage: "doc.on.doc") }
+                    Button { showImporter = true } label: { Label("导入表格", systemImage: "square.and.arrow.down") }
+                        .disabled(importing)
                 }
             }
             .sheet(isPresented: $showAdd) {
                 AddNameView(isItem: mode == 0)
-            }
-            .sheet(isPresented: $showPaste) {
-                PasteImportView { text in
-                    handleText(text)
-                }
             }
             .sheet(isPresented: $showConfirm) {
                 if let payload = pending {
@@ -112,12 +96,6 @@ struct EntryView: View {
                         confirmImport()
                     }
                 }
-            }
-            .alert("已复制最近一天的数据", isPresented: $copiedMsg) {
-                Button("好", role: .cancel) {}
-            }
-            .alert("没有更早的数据可复制", isPresented: $noPrevMsg) {
-                Button("好", role: .cancel) {}
             }
             .fileImporter(isPresented: $showImporter,
                           allowedContentTypes: [.json, .commaSeparatedText, .text,
@@ -244,9 +222,6 @@ struct EntryView: View {
     private func copyYesterday() {
         if let prev = store.previousDay(before: day) {
             store.copyDay(from: prev, to: day)
-            copiedMsg = true
-        } else {
-            noPrevMsg = true
         }
     }
 }

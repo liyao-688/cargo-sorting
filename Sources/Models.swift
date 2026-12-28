@@ -132,6 +132,11 @@ final class SortingStore: ObservableObject {
         days[to] = days[from] ?? []
     }
 
+    /// 一键清除某日全部数据
+    func clearDay(_ day: String) {
+        days[day] = []
+    }
+
     // MARK: - 导入当日表
 
     struct ImportPayload: Codable {

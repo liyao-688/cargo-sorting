@@ -17,9 +17,9 @@ struct RootView: View {
     var body: some View {
         TabView {
             EntryView()
-                .tabItem { Label("录入", systemImage: "square.and.pencil") }
+                .tabItem { Label("目录", systemImage: "list.bullet") }
             QueryView()
-                .tabItem { Label("语音查询", systemImage: "mic.fill") }
+                .tabItem { Label("查询", systemImage: "magnifyingglass") }
             StatsView()
                 .tabItem { Label("统计", systemImage: "chart.bar.fill") }
             AnalysisView()
