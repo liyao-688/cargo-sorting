@@ -9,6 +9,9 @@ import Combine
 /// - 微信式按住说话：按下开始聆听，松开收尾后查询；上滑取消；最长聆听 15 秒兜底
 /// - 播报使用 AVSpeechSynthesizer 系统中文语音；播报中可随时停止；保留上次播报内容以便重播
 final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    /// 设置页「试听」用的一份轻量实例：只为了出声，不碰麦克风
+    static let preview = SpeechManager()
+
     /// 识别中的文字：故意不做成 @Published —— 它每来一段都会变，
     /// 一发布就会把整页消息重绘一遍，语音卡顿大半是它造成的；界面只在松手时取一次最终结果
     var transcript: String = ""
@@ -260,20 +263,38 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     func speak(_ text: String) {
         guard !text.isEmpty else { return }
         synthesizer.stopSpeaking(at: .immediate)
-        lastSpokenText = text
+        // 念之前统一过一遍读法：斜杠、冒号、百分号不能让系统念成「杠」「比」
+        let say = SpeechManager.spoken(text)
+        lastSpokenText = say
 
         // 用 playback 分类，静音键打开时也能听见播报
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         try? session.setActive(true, options: [])
 
-        let utterance = AVSpeechUtterance(string: text)
+        let utterance = AVSpeechUtterance(string: say)
         // 优先用本机质量最高的中文音色，能用增强版就听起来自然得多
         utterance.voice = SpeechManager.bestChineseVoice()
         utterance.rate = AppSettings.shared.rate
         utterance.pitchMultiplier = 1.0
         utterance.volume = 1.0
         synthesizer.speak(utterance)
+    }
+
+    /// 播报前的读法归一：所有会被念错的符号在这里收口。
+    /// 「5/6」→ 六分之五、「3:1」→ 3比1、「20%」→ 百分之二十
+    static func spoken(_ text: String) -> String {
+        var s = TextCorrector.fixFractions(text)
+        s = s.replacingOccurrences(of: "／", with: "比")
+        s = s.replacingOccurrences(of: "/", with: "比")
+        s = s.replacingOccurrences(of: "：", with: "，")
+        s = s.replacingOccurrences(of: ":", with: "比")
+        s = s.replacingOccurrences(of: "%", with: "百分之")
+        s = s.replacingOccurrences(of: "℃", with: "摄氏度")
+        s = s.replacingOccurrences(of: "~", with: "到")
+        s = s.replacingOccurrences(of: "--", with: "")
+        s = s.replacingOccurrences(of: "—", with: "，")
+        return s
     }
 
     /// 本机能用的最好中文音色：优质(16+) / 增强 / 默认
