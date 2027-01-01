@@ -30,6 +30,9 @@ struct SettingsView: View {
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
         }
+        // 固定单栏：iPad 上也不会变成「左边导航、右边内容」那种分栏，
+        // 点开设置就是整页，不用再点上面那个按钮把侧栏拨出来
+        .navigationViewStyle(.stack)
         .overlay(alignment: .top) {
             if let t = toast {
                 Text(t)
