@@ -676,7 +676,10 @@ final class SortingStore: ObservableObject {
                        "今天的", "今天", "今日", "当日", "现在", "刚才",
                        "那个", "这个", "那里", "这里",
                        "在哪个", "哪个", "哪里", "哪儿",
-                       "谁家要的", "是谁家", "谁", "啥", "什么",
+                       "哪个单位的", "哪个单位", "单位要的", "单位要", "单位",
+                       "谁家要的", "是谁家", "谁家的", "谁家", "要的",
+                       "这是我的", "这是", "这是谁", "这家", "那家",
+                       "谁", "啥", "什么",
                        "还有没有", "还有", "都", "给我", "的", "了", "吗", "呢", "啊", "呀", "吧", "哦"]
         for f in fillers { s = s.replacingOccurrences(of: f, with: "") }
         let remove = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
@@ -789,11 +792,122 @@ final class SortingStore: ObservableObject {
         return (w, unit, rest)
     }
 
+    /// 从 i 起读一段数字（阿拉伯数字或中文数字），返回数值和结束位置。
+    /// 注意：Character.isNumber 对「五」「两」也返回 true（Unicode 数值属性），
+    /// 所以中文数字必须单独判断，否则「六分之五」会算成「六分之零」
+    private static func numRun(_ c: [Character], _ start: Int) -> (v: Double, end: Int)? {
+        guard start < c.count else { return nil }
+        let cnMap: [Character: Int] = ["零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3,
+                                       "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9]
+        func isADigit(_ ch: Character) -> Bool { ch >= "0" && ch <= "9" }
+        func isCNNum(_ ch: Character) -> Bool {
+            cnMap[ch] != nil || ch == "十" || ch == "百" || ch == "千"
+        }
+        if isADigit(c[start]) {
+            var j = start
+            var t = ""
+            while j < c.count, isADigit(c[j]) { t.append(c[j]); j += 1 }
+            if j + 1 < c.count, c[j] == ".", isADigit(c[j + 1]) {
+                t.append(".")
+                j += 1
+                while j < c.count, isADigit(c[j]) { t.append(c[j]); j += 1 }
+            }
+            guard let d = Double(t) else { return nil }
+            return (d, j)
+        }
+        if isCNNum(c[start]) {
+            var j = start
+            var t = ""
+            while j < c.count, isCNNum(c[j]) { t.append(c[j]); j += 1 }
+            return (Double(parseCN(t, map: cnMap)), j)
+        }
+        return nil
+    }
+
+    /// 把「六分之五」这类分数换成分货单上认的数字：六分之五 → 0.83、二分之一 → 0.5
+    /// 中文的「A分之B」里 B 是分子、A 是分母，所以是 B ÷ A
+    /// （不然归一化会把「六分之五斤」拆成「六分之」+ 5斤，答非所问）
+    static func fractionValue(_ s: String) -> String {
+        let c = Array(s)
+        var out = ""
+        var i = 0
+        while i < c.count {
+            if let a = numRun(c, i), a.end + 2 < c.count,
+               c[a.end] == "分", c[a.end + 1] == "之",
+               let b = numRun(c, a.end + 2), a.v > 0 {
+                out += trimNum(b.v / a.v)
+                i = b.end
+                continue
+            }
+            if let a = numRun(c, i) {
+                out += String(c[i..<a.end])
+                i = a.end
+                continue
+            }
+            out.append(c[i])
+            i += 1
+        }
+        return out
+    }
+
+    /// 读「六两」里的「六」：读到「两」就停（「两」本身是重量单位，不能被当成数字 2）
+    private static func liangRun(_ c: [Character], _ start: Int) -> (v: Double, end: Int)? {
+        let cnMap: [Character: Int] = ["零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3,
+                                       "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9]
+        func isADigit(_ ch: Character) -> Bool { ch >= "0" && ch <= "9" }
+        func isCNNum(_ ch: Character) -> Bool {
+            cnMap[ch] != nil || ch == "十" || ch == "百" || ch == "千"
+        }
+        var j = start
+        var t = ""
+        while j < c.count, isADigit(c[j]) || (isCNNum(c[j]) && c[j] != "两") {
+            t.append(c[j]); j += 1
+        }
+        guard !t.isEmpty, j < c.count, c[j] == "两" else { return nil }
+        if let d = Double(t) { return (d, j) }
+        return (Double(parseCN(t, map: cnMap)), j)
+    }
+
+    /// 「五斤六两」→ 5.6斤（现场最常这么报，以前只认 5 斤，剩下的「六两」被丢掉）
+    static func mixedWeight(_ s: String) -> String {
+        let c = Array(s)
+        var out = ""
+        var i = 0
+        while i < c.count {
+            if let a = numRun(c, i), a.end < c.count, c[a.end] == "斤",
+               let b = liangRun(c, a.end + 1) {
+                out += trimNum(a.v + b.v / 10) + "斤"
+                i = b.end + 1
+                continue
+            }
+            if let a = numRun(c, i) {
+                out += String(c[i..<a.end])
+                i = a.end
+                continue
+            }
+            out.append(c[i])
+            i += 1
+        }
+        return out
+    }
+
+    /// 0.8333 → 0.83；1.0 → 1
+    static func trimNum(_ v: Double) -> String {
+        let r = (v * 100).rounded() / 100
+        if r == r.rounded() { return String(Int(r)) }
+        var t = String(format: "%.2f", r)
+        while t.hasSuffix("0") { t.removeLast() }
+        if t.hasSuffix(".") { t.removeLast() }
+        return t
+    }
+
     /// context：上一句问的菜名，用来接上「3斤呢」「还有5斤的呢」这种省略句
     func search(_ raw: String, day: String, context: String? = nil) -> QueryResult {
         let ctx = (context ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let q0 = Self.normalizeQuery(raw)
-        let q = Self.arabicUnits(q0)
+        // 半斤先转（三斤半 → 3.5斤），再单位归一 → 分数换算 → 几斤几两合并，顺序不能换
+        let q = Self.mixedWeight(Self.fractionValue(
+            Self.arabicUnits(TextCorrector.fixHalves(q0))))
 
         // 陈述句打标：「举3到齐了」；问句「举3到齐了吗」不会走到这里
         if let mark = Self.markQuery(raw: raw, q: q), let stall = matchedStall(in: q) {
