@@ -63,9 +63,20 @@ struct QueryView: View {
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
-                dateBar
-                Divider()
-                chatList
+                ZStack {
+                    VStack(spacing: 0) {
+                        dateBar
+                        Divider()
+                        chatList
+                    }
+                    // 播报中：这块面板上碰一下就让声音闭嘴（不用去找按钮）
+                    if speech.isSpeaking {
+                        Color.clear
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .contentShape(Rectangle())
+                            .onTapGesture { speech.stopSpeaking() }
+                    }
+                }
                 if let err = speech.errorMessage {
                     Text(err)
                         .font(.caption)
@@ -266,15 +277,17 @@ struct QueryView: View {
     private func messageRow(_ m: ChatMessage) -> some View {
         HStack(alignment: .top, spacing: 8) {
             if m.isUser {
-                // 自己说的话：同一套卡片质感（圆角、描边、阴影都留着），
-                // 但用浅暖底 + 右下角收口，跟左边的回复区分开；不再有右侧小方块
-                VStack(alignment: .leading, spacing: 6) {
+                // 自己说的话：靠右，右边带一个「我」的说话图标（微信式）
+                // 卡片质感照旧（圆角、描边、阴影都留着），只是站到右边去
+                Spacer(minLength: 40)
+                VStack(alignment: .trailing, spacing: 6) {
                     Text("你说")
                         .font(.caption2.weight(.semibold))
                         .foregroundColor(Theme.amberDeep.opacity(0.9))
                     Text(m.text)
                         .font(.body)
                         .foregroundColor(.primary)
+                        .multilineTextAlignment(.trailing)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(13)
@@ -285,7 +298,7 @@ struct QueryView: View {
                         .stroke(Theme.amber.opacity(0.28), lineWidth: 1)
                 )
                 .shadow(color: Color.black.opacity(0.06), radius: 10, x: 0, y: 4)
-                Spacer(minLength: 24)
+                avatarBottle()
             } else {
                 avatar("waveform", tint: Theme.ink, solid: false)
                 VStack(alignment: .leading, spacing: 6) {
@@ -319,32 +332,117 @@ struct QueryView: View {
         }
     }
 
+    /// 说话图标：不给底块，直接浮在页面背景上，跟背景融在一起
     private func avatar(_ symbol: String, tint: Color, solid: Bool) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 7)
-                .fill(solid ? tint.opacity(0.15) : Color(.tertiarySystemBackground))
-            Image(systemName: symbol)
-                .font(.system(size: 16))
-                .foregroundColor(tint)
+        Image(systemName: symbol)
+            .font(.system(size: 19, weight: .medium))
+            .foregroundColor(tint)
+            .frame(width: 34, height: 34)
+    }
+
+    /// 「我说的」那一侧的小图标：一个立体的啤酒瓶
+    /// —— 金黄皇冠盖、长细颈、圆肩瓶身、中间一圈米白标签，左侧高光右侧暗边，脚下一层散影
+    /// 全自绘：不用 SF Symbol（没有酒瓶符号），也不铺底块，直接立在页面背景上
+    private func avatarBottle() -> some View {
+        let bodyW: CGFloat = 14
+        let bodyH: CGFloat = 27
+        // 棕色玻璃的横向受光：左亮 → 右暗 → 最右一道反光
+        let glass = LinearGradient(
+            gradient: Gradient(stops: [
+                .init(color: Color(red: 0.86, green: 0.50, blue: 0.20), location: 0.00),
+                .init(color: Color(red: 0.68, green: 0.35, blue: 0.11), location: 0.34),
+                .init(color: Color(red: 0.40, green: 0.18, blue: 0.05), location: 0.74),
+                .init(color: Color(red: 0.62, green: 0.32, blue: 0.11), location: 1.00)
+            ]),
+            startPoint: .leading, endPoint: .trailing
+        )
+        return ZStack {
+            // 脚下一层软散的影子：瓶子才像立着，不像贴片
+            Ellipse()
+                .fill(Color.black.opacity(0.22))
+                .frame(width: 12, height: 2.6)
+                .blur(radius: 1.6)
+                .offset(y: 15.0)
+
+            VStack(spacing: 0) {
+                // 皇冠盖：金属金，上亮下暗，腰上一道压痕
+                RoundedRectangle(cornerRadius: 1.2, style: .continuous)
+                    .fill(LinearGradient(
+                        gradient: Gradient(stops: [
+                            .init(color: Color(red: 1.00, green: 0.89, blue: 0.62), location: 0.00),
+                            .init(color: Color(red: 0.91, green: 0.72, blue: 0.31), location: 0.55),
+                            .init(color: Color(red: 0.64, green: 0.44, blue: 0.11), location: 1.00)
+                        ]),
+                        startPoint: .top, endPoint: .bottom))
+                    .frame(width: 7.6, height: 3.6)
+                    .overlay(alignment: .bottom) {
+                        Rectangle()
+                            .fill(Color.black.opacity(0.18))
+                            .frame(height: 0.8)
+                    }
+
+                // 瓶身
+                BeerBottleShape()
+                    .fill(glass)
+                    // 标签：米白，压在下半截瓶身上，本身也按瓶身弧度做一点点明暗
+                    .overlay(alignment: .bottom) {
+                        VStack(spacing: 1.1) {
+                            RoundedRectangle(cornerRadius: 0.5)
+                                .fill(Color(red: 0.55, green: 0.30, blue: 0.10).opacity(0.55))
+                                .frame(width: 8, height: 0.9)
+                            RoundedRectangle(cornerRadius: 0.5)
+                                .fill(Color(red: 0.55, green: 0.30, blue: 0.10).opacity(0.35))
+                                .frame(width: 6, height: 0.9)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 7.4)
+                        .background(
+                            LinearGradient(
+                                gradient: Gradient(stops: [
+                                    .init(color: Color(red: 0.99, green: 0.96, blue: 0.88), location: 0.00),
+                                    .init(color: Color(red: 0.94, green: 0.90, blue: 0.80), location: 0.62),
+                                    .init(color: Color(red: 0.80, green: 0.74, blue: 0.62), location: 1.00)
+                                ]),
+                                startPoint: .leading, endPoint: .trailing)
+                        )
+                        .padding(.bottom, 5.2)
+                    }
+                    // 玻璃表面的竖高光：压在标签上，才像反光而不是贴纸
+                    .overlay {
+                        GeometryReader { g in
+                            Capsule()
+                                .fill(LinearGradient(
+                                    colors: [Color.white.opacity(0.62),
+                                             Color.white.opacity(0.06)],
+                                    startPoint: .top, endPoint: .bottom))
+                                .frame(width: 1.8, height: g.size.height * 0.58)
+                                .offset(x: g.size.width * 0.21, y: g.size.height * 0.26)
+                                .blur(radius: 0.35)
+                        }
+                    }
+                    .clipShape(BeerBottleShape())
+                    .frame(width: bodyW, height: bodyH)
+                    // 整瓶一层贴身投影，立体感的最后一笔
+                    .shadow(color: Color.black.opacity(0.28), radius: 1.1, x: 0.7, y: 1.3)
+            }
         }
         .frame(width: 34, height: 34)
     }
 
     private var botFooter: some View {
         HStack(spacing: 14) {
-            Button { speech.replay() } label: {
-                Label("再听一遍", systemImage: "speaker.waveform")
-                    .font(.caption)
-            }
-            .buttonStyle(.plain)
-            .foregroundColor(Theme.amberDeep)
             if speech.isSpeaking {
-                Button { speech.stopSpeaking() } label: {
-                    Label("停止播报", systemImage: "stop.circle")
+                // 不再给「停止播报」按钮：碰一下屏幕就停，这里只做个提示
+                Label("正在播报 · 碰一下屏幕就停", systemImage: "speaker.wave.2.fill")
+                    .font(.caption)
+                    .foregroundColor(Theme.amberDeep)
+            } else {
+                Button { speech.replay() } label: {
+                    Label("再听一遍", systemImage: "speaker.waveform")
                         .font(.caption)
                 }
                 .buttonStyle(.plain)
-                .foregroundColor(Theme.ruby)
+                .foregroundColor(Theme.amberDeep)
             }
             Spacer()
         }
@@ -432,24 +530,62 @@ struct QueryView: View {
         } else {
             Divider()
             ForEach(r.rows) { row in
-                rowLine(row)
+                rowLine(r, row)
             }
         }
     }
 
-    private func rowLine(_ row: QueryRow) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(row.name)
-                .font(.body)
-            if !row.note.isEmpty {
-                // 备注跟数量同字号、带括号，现场一眼能看到第二笔
-                Text(row.noteText)
+    /// 一行查询结果：右边带勾，点一下就是「这行分好了」（跟今日分货同一份数据）
+    @ViewBuilder
+    private func rowLine(_ r: QueryResult, _ row: QueryRow) -> some View {
+        let names = pickNames(r, row)
+        let done = store.isPickDone(item: names.item, stall: names.stall,
+                                   qty: row.qty, unit: row.unit, day: day)
+        let canMark = names.stall != ""
+        Button {
+            guard canMark else { return }
+            store.togglePickDone(item: names.item, stall: names.stall,
+                                 qty: row.qty, unit: row.unit, day: day)
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if canMark {
+                    Image(systemName: done ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 17))
+                        .foregroundColor(done ? Theme.jade : Color(.tertiaryLabel))
+                }
+                Text(row.name)
                     .font(.body)
-                    .foregroundColor(Theme.amberDeep)
+                    .strikethrough(done)
+                    .foregroundColor(done ? .secondary : .primary)
+                if !row.note.isEmpty {
+                    // 备注跟数量同字号、带括号，现场一眼能看到第二笔
+                    Text(row.noteText)
+                        .font(.body)
+                        .foregroundColor(Theme.amberDeep)
+                }
+                Spacer()
+                Text(row.text)
+                    .font(.body.bold())
+                    .foregroundColor(done ? .secondary : .primary)
+                if done {
+                    Text("已分")
+                        .font(.caption2)
+                        .foregroundColor(Theme.jade)
+                }
             }
-            Spacer()
-            Text(row.text)
-                .font(.body.bold())
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 这行对应「哪样菜 + 哪个档口」：按档口查时，行里写的是菜品名
+    private func pickNames(_ r: QueryResult, _ row: QueryRow) -> (item: String, stall: String) {
+        switch r.kind {
+        case .stall:
+            return (row.name, r.title)
+        case .item, .weight:
+            return (r.item.isEmpty ? r.title : r.item, row.name)
+        default:
+            return ("", "")
         }
     }
 
@@ -889,7 +1025,7 @@ struct QueryView: View {
                         .font(.subheadline)
                     Text("用法").font(.headline)
                     Text("· 底部「按住 说话」松开即查询，说话时能看到音量条；点左下角键盘图标可以打字\n"
-                         + "· 每条答复下面有「再听一遍」，播报中点「停止播报」\n"
+                         + "· 每条答复下面有「再听一遍」；播报的时候碰一下屏幕就立刻停\n"
                          + "· 输入栏上方「今日分货」点开能看到当天每一笔记录，勾一下就标已分")
                         .font(.subheadline)
                     Text("权限").font(.headline)
@@ -1030,6 +1166,41 @@ struct QueryView: View {
             }
             return parts.joined(separator: "。")
         }
+    }
+}
+
+/// 啤酒瓶的轮廓：长细颈 + 圆肩 + 直身 + 微收的瓶底
+/// 单独抽成 Shape，是为了让填充、高光、标签三层共用同一条边，边线才不会毛
+struct BeerBottleShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        let w = rect.width
+        let h = rect.height
+        let cx = rect.midX
+        let neckW = w * 0.34
+        let shoulderY = h * 0.30
+        let shoulderR = w * 0.45
+        let corner: CGFloat = 2.2
+
+        // 左颈口 → 右颈口 → 右肩 → 右身 → 右底 → 左底 → 左身 → 左肩 → 回颈口
+        p.move(to: CGPoint(x: cx - neckW / 2, y: rect.minY))
+        p.addLine(to: CGPoint(x: cx + neckW / 2, y: rect.minY))
+        p.addLine(to: CGPoint(x: cx + neckW / 2, y: shoulderY - 1.0))
+        p.addCurve(to: CGPoint(x: rect.maxX, y: shoulderY + shoulderR * 0.85),
+                   control1: CGPoint(x: cx + neckW / 2 + 0.5, y: shoulderY + 0.7),
+                   control2: CGPoint(x: rect.maxX - 0.8, y: shoulderY + 0.1))
+        p.addLine(to: CGPoint(x: rect.maxX, y: h - corner))
+        p.addQuadCurve(to: CGPoint(x: rect.maxX - corner, y: h),
+                       control: CGPoint(x: rect.maxX, y: h))
+        p.addLine(to: CGPoint(x: rect.minX + corner, y: h))
+        p.addQuadCurve(to: CGPoint(x: rect.minX, y: h - corner),
+                       control: CGPoint(x: rect.minX, y: h))
+        p.addLine(to: CGPoint(x: rect.minX, y: shoulderY + shoulderR * 0.85))
+        p.addCurve(to: CGPoint(x: cx - neckW / 2, y: shoulderY - 1.0),
+                   control1: CGPoint(x: rect.minX + 0.8, y: shoulderY + 0.1),
+                   control2: CGPoint(x: cx - neckW / 2 - 0.5, y: shoulderY + 0.7))
+        p.closeSubpath()
+        return p
     }
 }
 
