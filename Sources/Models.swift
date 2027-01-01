@@ -470,6 +470,36 @@ final class SortingStore: ObservableObject {
         picks[day] = list
     }
 
+    /// 查询结果行直接打勾：有这条分货记录就翻过来；
+    /// 没有就补一条并记成「已分」——跟「今日分货」里勾的是同一份数据
+    /// 同规格同档口可能有好几份（表里写 3+3），勾一行就把这几份一起翻
+    func togglePickDone(item: String, stall: String, qty: Double, unit: String, day: String) {
+        var list = picks[day] ?? []
+        let hit = list.indices.filter {
+            list[$0].item == item && list[$0].stall == stall
+                && list[$0].unit == unit && abs(list[$0].qty - qty) < 0.01
+        }
+        if hit.isEmpty {
+            list.append(Pick(id: UUID().uuidString, time: Self.timeKey(of: Date()),
+                             item: item, qty: qty, unit: unit, stall: stall,
+                             done: true, seq: 1))
+        } else {
+            let allDone = hit.allSatisfy { list[$0].done }
+            for i in hit { list[i].done = !allDone }
+        }
+        picks[day] = list
+    }
+
+    /// 这行是否已经勾掉（全部份数都分完才算勾上）
+    func isPickDone(item: String, stall: String, qty: Double, unit: String, day: String) -> Bool {
+        let list = (picks[day] ?? []).filter {
+            $0.item == item && $0.stall == stall
+                && $0.unit == unit && abs($0.qty - qty) < 0.01
+        }
+        if list.isEmpty { return false }
+        return list.allSatisfy { $0.done }
+    }
+
     func markAllPicksDone(day: String) {
         var list = picks[day] ?? []
         for i in list.indices { list[i].done = true }
