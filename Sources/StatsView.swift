@@ -119,7 +119,7 @@ struct StatsView: View {
                         summaryRow(title: "包装格", value: "\(snap.packCells) 条（筐/捆/包，不计斤）")
                     }
                     if snap.picksCount > 0 {
-                        summaryRow(title: "分货记录", value: "\(snap.picksCount) 笔（已分 \(snap.picksDone)）")
+                        summaryRow(title: "已到货记录", value: "\(snap.picksCount) 笔（已到 \(snap.picksDone)）")
                     }
                 }
 
