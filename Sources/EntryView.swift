@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 /// 每日录入：按菜品或按档口填写数量（斤）与备注，支持复制昨日、新增菜品/档口、导入文档与粘贴表格文字
 struct EntryView: View {
     @EnvironmentObject var store: SortingStore
+    /// 观察设置：换了底色/强调色当场生效
+    @ObservedObject private var settings = AppSettings.shared
     @State private var date = Date()
     @State private var didInitDate = false
     @State private var mode = 0
@@ -16,116 +18,174 @@ struct EntryView: View {
     @State private var importing = false
     /// 按档口视图：只看还没标「已到齐」的档口
     @State private var onlyUnmarked = false
+    /// 菜品目录里展开的这一行：就地勾各档口到齐，不用再进详情
+    @State private var expandedItem: String? = nil
+    /// 「还差谁没到齐」清单
+    @State private var showMissing = false
+    /// 算好的当日汇总：只在换日期 / 数据变了 / 勾了到齐时重算，body 刷新直接复用
+    @State private var agg: DayAgg? = nil
 
     private var day: String { SortingStore.dayKey(of: date) }
 
-    /// 当前日期有多少条记录，直接显示在顶部，跨日期看得见
-    private var dayCount: Int { store.cells(on: day).count }
-
-    /// 这天「应该有货」的档口（当日有数据的 + 上一个有数据日的），以及其中已标到齐的数量
-    private var expectedStalls: [String] { store.arrivalReport(day: day).expectedStalls }
-    private var markedStallCount: Int { expectedStalls.filter { store.isArrived($0, day: day) }.count }
-    /// 上一天有货、这天一条都没录的档口数——漏录会藏在这里
-    private var noDataCount: Int { store.arrivalReport(day: day).noData.count }
-
-    private var filteredItems: [String] {
-        store.allItems.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) }
-    }
-    private var filteredStalls: [String] {
-        let base = store.allStalls.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) }
-        return onlyUnmarked ? base.filter { !store.isArrived($0, day: day) } : base
+    /// 菜品行用的汇总（纯数据，行视图不再自己去扫全表）
+    struct ItemAgg: Identifiable {
+        let id: String
+        let stalls: Int
+        let arrived: Int
+        let total: Double
     }
 
-    var body: some View {
-        NavigationView {
+    /// 档口行用的汇总
+    struct StallAgg: Identifiable {
+        let id: String
+        let kinds: Int
+        let total: Double
+        let arrived: Bool
+        let noData: Bool
+    }
+
+    /// 当日全部汇总：主卡、进度条、底栏、每一行都吃这一份，body 里只算一次
+    struct DayAgg {
+        var report: ArrivalInfo
+        var marked: Int
+        var noData: Int
+        var count: Int
+        var total: Double
+        var items: [ItemAgg]
+        var stalls: [StallAgg]
+    }
+
+    private func aggregate() -> DayAgg {
+        let cells = store.cells(on: day)
+        let report = store.arrivalReport(day: day)
+        let arrivedSet = report.arrivedMarked
+        let noDataSet = Set(report.noData)
+
+        var byItem: [String: [Cell]] = [:]
+        var byStall: [String: [Cell]] = [:]
+        for c in cells {
+            byItem[c.item, default: []].append(c)
+            byStall[c.stall, default: []].append(c)
+        }
+
+        var items: [ItemAgg] = []
+        items.reserveCapacity(byItem.count)
+        for (item, list) in byItem {
+            let names = Set(list.map { $0.stall })
+            var arrived = 0
+            for s in names where arrivedSet.contains(s) { arrived += 1 }
+            let total = list.filter { $0.unit.isEmpty }.reduce(0) { $0 + $1.foodQty }
+            items.append(ItemAgg(id: item, stalls: names.count, arrived: arrived, total: total))
+        }
+        // 跟「菜品」列表同样的顺序：先按词表，词表外的按现有顺序补在后面
+        let order = store.allItems
+        var pos: [String: Int] = [:]
+        for (i, n) in order.enumerated() { pos[n] = i }
+        items.sort { (pos[$0.id] ?? Int.max, $0.id) < (pos[$1.id] ?? Int.max, $1.id) }
+
+        var stalls: [StallAgg] = []
+        stalls.reserveCapacity(byStall.count)
+        let names = Set(byStall.keys).union(report.expectedStalls)
+        for stall in names {
+            let list = byStall[stall] ?? []
+            let total = list.filter { $0.unit.isEmpty }.reduce(0) { $0 + $1.foodQty }
+            stalls.append(StallAgg(id: stall,
+                                   kinds: Set(list.map { $0.item }).count,
+                                   total: total,
+                                   arrived: arrivedSet.contains(stall),
+                                   noData: noDataSet.contains(stall)))
+        }
+        let stallOrder = store.allStalls
+        var spos: [String: Int] = [:]
+        for (i, n) in stallOrder.enumerated() { spos[n] = i }
+        stalls.sort { (spos[$0.id] ?? Int.max, $0.id) < (spos[$1.id] ?? Int.max, $1.id) }
+
+        return DayAgg(report: report,
+                      marked: report.expectedStalls.filter { arrivedSet.contains($0) }.count,
+                      noData: noDataSet.count,
+                      count: cells.count,
+                      total: store.dayTotal(day),
+                      items: items,
+                      stalls: stalls)
+    }
+
+    private func filteredItems(_ a: DayAgg) -> [ItemAgg] {
+        guard !search.isEmpty else { return a.items }
+        return a.items.filter { $0.id.localizedCaseInsensitiveContains(search) }
+    }
+
+    private func filteredStalls(_ a: DayAgg) -> [StallAgg] {
+        var base = a.stalls
+        if !search.isEmpty { base = base.filter { $0.id.localizedCaseInsensitiveContains(search) } }
+        return onlyUnmarked ? base.filter { !$0.arrived } : base
+    }
+
+    var body: some View { content() }
+
+    private func content() -> some View {
+        // 有缓存就复用，避免每次刷新都把当天数据重新分组、排序一遍
+        let a = agg ?? aggregate()
+        return NavigationView {
             List {
                 // 主卡：日期、总量、到齐环、三格小数字
                 Section {
-                    heroCard
+                    heroCard(a)
                         .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 6, trailing: 16))
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                 }
 
-                // 日期 / 搜索 / 视图切换
+                // 日期 / 搜索 / 切换：合在一张卡里，不再三条白条堆着
                 Section {
-                    HStack(spacing: 8) {
-                        Image(systemName: "calendar")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(Theme.amber)
-                        DatePicker("日期", selection: $date, displayedComponents: .date)
-                            .datePickerStyle(.compact)
-                        Spacer()
-                        if day != SortingStore.dayKey(of: Date()) {
-                            Button("今天") { date = Date() }
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Theme.amber.opacity(0.14))
-                                .foregroundColor(Theme.amberDeep)
-                                .clipShape(Capsule())
-                        }
-                    }
-                    .listRowSeparator(.hidden)
-
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.secondary)
-                        TextField(mode == 0 ? "搜索菜品" : "搜索档口", text: $search)
-                            .textFieldStyle(.plain)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                        if !search.isEmpty {
-                            Button {
-                                search = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundColor(.secondary)
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                    }
-                    .listRowSeparator(.hidden)
-
-                    modeSwitch
+                    topCard
+                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 2, trailing: 16))
+                        .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
+                }
+
+                // 还差谁没到齐：一条横幅，点进去只剩未到齐的档口
+                if max(a.report.expectedStalls.count - a.marked, 0) > 0 {
+                    Section {
+                        missingBanner(a)
+                            .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
                 }
 
                 if mode == 1 {
                     Section {
-                        arrivalRow
+                        arrivalRow(a)
                     }
                 }
 
                 Section(header: Text(mode == 0 ? "菜品" : "档口")) {
                     if mode == 0 {
-                        if filteredItems.isEmpty { emptyRow }
-                        ForEach(filteredItems, id: \.self) { item in
-                            NavigationLink(destination: ItemDetailView(item: item, day: day)) {
-                                ItemRowView(item: item, day: day)
-                            }
+                        if filteredItems(a).isEmpty { emptyRow }
+                        ForEach(filteredItems(a)) { row in
+                            itemRow(row)
                         }
                     } else {
-                        if filteredStalls.isEmpty { emptyRow }
-                        ForEach(filteredStalls, id: \.self) { stall in
+                        if filteredStalls(a).isEmpty { emptyRow }
+                        ForEach(filteredStalls(a)) { row in
                             HStack(spacing: 10) {
                                 // 行内点一下就打标，不用进详情
                                 Button {
                                     withAnimation(.easeInOut(duration: 0.15)) {
-                                        store.toggleArrived(stall, day: day)
+                                        store.toggleArrived(row.id, day: day)
+                                        agg = aggregate()
                                     }
                                 } label: {
-                                    Image(systemName: store.isArrived(stall, day: day)
+                                    Image(systemName: row.arrived
                                           ? "checkmark.circle.fill" : "circle")
                                         .font(.system(size: 22))
-                                        .foregroundColor(store.isArrived(stall, day: day)
+                                        .foregroundColor(row.arrived
                                                          ? Theme.jade : Color(.tertiaryLabel))
                                 }
                                 .buttonStyle(.borderless)
 
-                                NavigationLink(destination: StallDetailView(stall: stall, day: day)) {
-                                    StallRowView(stall: stall, day: day)
+                                NavigationLink(destination: StallDetailView(stall: row.id, day: day)) {
+                                    StallRowView(row: row)
                                 }
                             }
                         }
@@ -134,7 +194,7 @@ struct EntryView: View {
 
                 Section {
                 } footer: {
-                    Text("共 \(dayCount) 条 · 合计 \(fmtQty(store.dayTotal(day))) 斤")
+                    Text("共 \(a.count) 条 · 合计 \(fmtQty(a.total)) 斤")
                         .font(.caption)
                         .frame(maxWidth: .infinity, alignment: .center)
                 }
@@ -148,7 +208,10 @@ struct EntryView: View {
                     didInitDate = true
                     date = store.date(forDay: store.defaultDay)
                 }
+                agg = aggregate()
             }
+            .onChange(of: day) { _ in agg = aggregate() }
+            .onChange(of: store.dataSignature) { _ in agg = aggregate() }
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     Menu {
@@ -220,12 +283,135 @@ struct EntryView: View {
             }
         }
         .navigationViewStyle(.stack)
+        .sheet(isPresented: $showMissing, onDismiss: { agg = aggregate() }) {
+            MissingStallSheet(day: day)
+                .environmentObject(store)
+        }
     }
 
     // MARK: - 首页组件
 
+    /// 顶部操作卡：日期 + 今天/明天/后天 + 搜索 + 视图切换，一张卡装完
+    private var topCard: some View {
+        VStack(spacing: 11) {
+            HStack(spacing: 8) {
+                Image(systemName: "calendar")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Theme.amber)
+                DatePicker("日期", selection: $date, displayedComponents: .date)
+                    .datePickerStyle(.compact)
+                    .labelsHidden()
+                Spacer(minLength: 4)
+            }
+
+            // 预录明天、后天是日常操作，别让人去翻日历
+            HStack(spacing: 6) {
+                ForEach(dayShortcuts) { item in
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) { date = item.date }
+                    } label: {
+                        Text(item.title)
+                            .font(.system(size: 12, weight: day == item.key ? .bold : .medium))
+                            .foregroundColor(day == item.key ? .white : Theme.ink.opacity(0.7))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(day == item.key
+                                          ? AnyShapeStyle(Theme.amberGradient)
+                                          : AnyShapeStyle(Color(.tertiarySystemGroupedBackground)))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.06))
+                .frame(height: 1)
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.secondary)
+                TextField(mode == 0 ? "搜索菜品" : "搜索档口", text: $search)
+                    .textFieldStyle(.plain)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                if !search.isEmpty {
+                    Button {
+                        search = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+
+            modeSwitch
+        }
+        .padding(12)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+        .shadow(color: Color.black.opacity(0.05), radius: 10, x: 0, y: 4)
+    }
+
+    /// 今天 / 明天 / 后天 三个快捷日期
+    private var dayShortcuts: [DayChip] {
+        let cal = Calendar.current
+        let names = ["今天", "明天", "后天"]
+        return (0..<3).map { i in
+            let d = cal.date(byAdding: .day, value: i, to: Date()) ?? Date()
+            return DayChip(key: SortingStore.dayKey(of: d), title: names[i], date: d)
+        }
+    }
+
+    /// 还差谁没到齐：一条横幅，点进去只剩没到齐的档口，一路打勾
+    @ViewBuilder
+    private func missingBanner(_ a: DayAgg) -> some View {
+        let expected = a.report.expectedStalls.count
+        let missing = max(expected - a.marked, 0)
+        if missing > 0 {
+            Button {
+                showMissing = true
+            } label: {
+                HStack(spacing: 10) {
+                    ZStack {
+                        Circle()
+                            .fill(Theme.ruby.opacity(0.12))
+                            .frame(width: 32, height: 32)
+                        Image(systemName: "shippingbox.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(Theme.ruby)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("还差 \(missing) 个档口没到齐")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(Theme.ink)
+                        Text(a.report.unmarked.prefix(3).joined(separator: "、")
+                             + (a.report.unmarked.count > 3 ? " 等" : ""))
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(Color(.tertiaryLabel))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color(.secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+                .shadow(color: Color.black.opacity(0.05), radius: 10, x: 0, y: 4)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
     /// 顶部主卡
-    private var heroCard: some View {
+    private func heroCard(_ a: DayAgg) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
@@ -235,15 +421,15 @@ struct EntryView: View {
                     Text(mode == 0 ? "菜品目录" : "档口到货")
                         .font(.system(size: 25, weight: .bold, design: .rounded))
                         .foregroundColor(.white)
-                    Text(dayCount > 0
-                         ? "\(dayCount) 条记录 · 合计 \(fmtQty(store.dayTotal(day))) 斤"
+                    Text(a.count > 0
+                         ? "\(a.count) 条记录 · 合计 \(fmtQty(a.total)) 斤"
                          : "还没有录入，用「导入表格」或「+」新增")
                         .font(.footnote)
                         .foregroundColor(.white.opacity(0.85))
                         .lineLimit(2)
                 }
                 Spacer(minLength: 8)
-                arrivalRing
+                arrivalRing(a)
             }
 
             HStack(spacing: 0) {
@@ -251,7 +437,7 @@ struct EntryView: View {
                 heroDivider
                 heroStat("档口", "\(store.allStalls.count)")
                 heroDivider
-                heroStat("未到齐", "\(max(expectedStalls.count - markedStallCount, 0))")
+                heroStat("未到齐", "\(max(a.report.expectedStalls.count - a.marked, 0))")
             }
         }
         .padding(18)
@@ -261,9 +447,9 @@ struct EntryView: View {
     }
 
     /// 右侧到齐环
-    private var arrivalRing: some View {
-        let total = max(expectedStalls.count, 1)
-        let done = markedStallCount
+    private func arrivalRing(_ a: DayAgg) -> some View {
+        let total = max(a.report.expectedStalls.count, 1)
+        let done = a.marked
         let ratio = min(max(Double(done) / Double(total), 0.001), 1)
         return ZStack {
             Circle()
@@ -273,8 +459,8 @@ struct EntryView: View {
                 .stroke(Color.white, style: StrokeStyle(lineWidth: 7, lineCap: .round))
                 .rotationEffect(.degrees(-90))
             VStack(spacing: 0) {
-                Text("\(done)/\(expectedStalls.count)")
-                    .font(Theme.num(15))
+                Text("\(done)/\(a.report.expectedStalls.count)")
+                    .font(Theme.num(15)).monospacedDigit()
                     .foregroundColor(.white)
                 Text("到齐")
                     .font(.system(size: 9, weight: .semibold))
@@ -287,7 +473,7 @@ struct EntryView: View {
     private func heroStat(_ title: String, _ value: String) -> some View {
         VStack(spacing: 2) {
             Text(value)
-                .font(Theme.num(18))
+                .font(Theme.num(18)).monospacedDigit()
                 .foregroundColor(.white)
             Text(title)
                 .font(.system(size: 10, weight: .medium))
@@ -331,31 +517,130 @@ struct EntryView: View {
     }
 
     /// 按档口时的到齐进度条
-    private var arrivalRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func arrivalRow(_ a: DayAgg) -> some View {
+        let expected = a.report.expectedStalls.count
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("已到齐 \(markedStallCount)/\(expectedStalls.count) 个档口")
+                Text("已到齐 \(a.marked)/\(expected) 个档口")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundColor(expectedStalls.isEmpty
+                    .foregroundColor(expected == 0
                                      ? .secondary
-                                     : (markedStallCount == expectedStalls.count ? Theme.jade : Theme.amberDeep))
+                                     : (a.marked == expected ? Theme.jade : Theme.amberDeep))
                 Spacer()
                 Toggle("只看未到齐", isOn: $onlyUnmarked)
                     .font(.subheadline)
                     .fixedSize()
                     .tint(Theme.amber)
             }
-            ProgressView(value: Double(markedStallCount),
-                         total: Double(max(expectedStalls.count, 1)))
-                .tint(markedStallCount == expectedStalls.count && !expectedStalls.isEmpty
+            ProgressView(value: Double(a.marked),
+                         total: Double(max(expected, 1)))
+                .tint(a.marked == expected && expected > 0
                       ? Theme.jade : Theme.amber)
-            if noDataCount > 0 {
-                Text("其中 \(noDataCount) 个整条还没录")
+            if a.noData > 0 {
+                Text("其中 \(a.noData) 个整条还没录")
                     .font(.caption)
                     .foregroundColor(Theme.ruby)
             }
         }
         .padding(.vertical, 2)
+    }
+
+    // MARK: - 菜品行（点开就地勾到齐）
+
+    private func itemRow(_ row: ItemAgg) -> some View {
+        let open = expandedItem == row.id
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    expandedItem = open ? nil : row.id
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    ItemRowView(row: row)
+                    if row.stalls > 0 {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(Color(.tertiaryLabel))
+                            .rotationEffect(.degrees(open ? 180 : 0))
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if open {
+                itemStallPanel(item: row.id)
+                    .padding(.leading, 50)
+                    .padding(.top, 6)
+                    .padding(.bottom, 4)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    /// 这一样菜的各个档口：一行一个圈，点一下就标这家货已到齐
+    private func itemStallPanel(item: String) -> some View {
+        let list = stallCells(of: item)
+        return VStack(alignment: .leading, spacing: 9) {
+            Text(list.isEmpty ? "今天没有档口要这货" : "勾一下＝这家档口货已到齐")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            ForEach(list.indices, id: \.self) { i in
+                let c = list[i]
+                HStack(spacing: 9) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            store.toggleArrived(c.stall, day: day)
+                            agg = aggregate()
+                        }
+                    } label: {
+                        Image(systemName: store.isArrived(c.stall, day: day)
+                              ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 20))
+                            .foregroundColor(store.isArrived(c.stall, day: day)
+                                             ? Theme.jade : Color(.tertiaryLabel))
+                    }
+                    .buttonStyle(.borderless)
+
+                    Text(c.stall)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(store.isArrived(c.stall, day: day) ? .secondary : .primary)
+                    if !c.note.isEmpty {
+                        Text("（备注：\(c.note)）")
+                            .font(.subheadline)
+                            .foregroundColor(Theme.amberDeep)
+                    }
+                    Spacer(minLength: 6)
+                    Text(qtyText(c))
+                        .font(Theme.num(16, weight: .semibold)).monospacedDigit()
+                        .foregroundColor(Theme.amberDeep)
+                }
+            }
+            if !list.isEmpty {
+                NavigationLink(destination: ItemDetailView(item: item, day: day)) {
+                    HStack(spacing: 4) {
+                        Text("看全部明细")
+                            .font(.caption.weight(.semibold))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .foregroundColor(Theme.amberDeep)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    private func stallCells(of item: String) -> [Cell] {
+        let list = store.cells(on: day).filter { $0.item == item }
+        var pos: [String: Int] = [:]
+        for (i, n) in store.allStalls.enumerated() { pos[n] = i }
+        return list.sorted { (pos[$0.stall] ?? Int.max, $0.stall) < (pos[$1.stall] ?? Int.max, $1.stall) }
+    }
+
+    private func qtyText(_ c: Cell) -> String {
+        c.unit.isEmpty ? fmtQty(c.qty) + " 斤" : fmtQty(c.qty) + c.unit
     }
 
     private var emptyRow: some View {
@@ -557,7 +842,7 @@ struct ItemDetailView: View {
                     RowLabel(title: "合计", symbol: "equal.circle.fill", tint: Theme.amber)
                     Spacer()
                     Text(fmtQty(store.itemTotal(item, day: day)))
-                        .font(Theme.num(24))
+                        .font(Theme.num(24)).monospacedDigit()
                         .foregroundColor(Theme.amberDeep)
                     Text("斤")
                         .font(.caption.weight(.semibold))
@@ -594,7 +879,7 @@ struct StallDetailView: View {
                     RowLabel(title: "合计", symbol: "equal.circle.fill", tint: Theme.amber)
                     Spacer()
                     Text(fmtQty(store.stallTotal(stall, day: day)))
-                        .font(Theme.num(24))
+                        .font(Theme.num(24)).monospacedDigit()
                         .foregroundColor(Theme.amberDeep)
                     Text("斤")
                         .font(.caption.weight(.semibold))
@@ -643,7 +928,7 @@ struct CellRow: View {
                 TextField("0", value: qtyBinding, format: .number)
                     .keyboardType(.decimalPad)
                     .multilineTextAlignment(.trailing)
-                    .font(Theme.num(17, weight: .semibold))
+                    .font(Theme.num(17, weight: .semibold)).monospacedDigit()
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 78)
                 Text(unit.isEmpty ? "斤" : unit)
@@ -717,10 +1002,12 @@ struct AddNameView: View {
     }
 }
 
-/// 首字色块：像一线 App 的分类头像
+/// 首字色块：像一线 App 的分类头像。
+/// 菜品用方形、档口用圆形 —— 一眼就知道自己在哪一层，不用读字
 struct Glyph: View {
     var char: String
     var tint: Color
+    var round: Bool = false
 
     var body: some View {
         Text(String(char.prefix(1)))
@@ -732,38 +1019,32 @@ struct Glyph: View {
                                startPoint: .topLeading,
                                endPoint: .bottomTrailing)
             )
-            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .clipShape(round
+                       ? AnyShape(Circle())
+                       : AnyShape(RoundedRectangle(cornerRadius: 11, style: .continuous)))
     }
 }
 
-/// 目录行：菜品
+/// 目录行：菜品（只吃算好的汇总，不自己扫全表）
 struct ItemRowView: View {
-    @EnvironmentObject var store: SortingStore
-    let item: String
-    let day: String
-
-    private var stalls: Set<String> {
-        Set(store.cells(on: day).filter { $0.item == item }.map { $0.stall })
-    }
-    private var arrived: Int { stalls.filter { store.isArrived($0, day: day) }.count }
-    private var total: Double { store.itemTotal(item, day: day) }
+    let row: EntryView.ItemAgg
 
     var body: some View {
         HStack(spacing: 12) {
-            Glyph(char: item, tint: Theme.jade)
+            Glyph(char: row.id, tint: Theme.jade)
             VStack(alignment: .leading, spacing: 3) {
-                Text(item)
+                Text(row.id)
                     .font(.body.weight(.semibold))
                     .lineLimit(1)
-                Text(stalls.isEmpty ? "没有档口要这货" : "\(stalls.count) 个档口 · 已到 \(arrived)")
+                Text(row.stalls == 0 ? "没有档口要这货" : "\(row.stalls) 个档口 · 已到 \(row.arrived)")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
             Spacer(minLength: 6)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(total > 0 ? fmtQty(total) : "—")
-                    .font(Theme.num(20, weight: .semibold))
-                    .foregroundColor(total > 0 ? Theme.amberDeep : Color(.tertiaryLabel))
+                Text(row.total > 0 ? fmtQty(row.total) : "—")
+                    .font(Theme.num(20, weight: .semibold)).monospacedDigit()
+                    .foregroundColor(row.total > 0 ? Theme.amberDeep : Color(.tertiaryLabel))
                 Text("斤")
                     .font(.caption2.weight(.semibold))
                     .foregroundColor(.secondary)
@@ -775,41 +1056,33 @@ struct ItemRowView: View {
 
 /// 目录行：档口
 struct StallRowView: View {
-    @EnvironmentObject var store: SortingStore
-    let stall: String
-    let day: String
-
-    private var cells: [Cell] { store.cells(on: day).filter { $0.stall == stall } }
-    private var kinds: Int { Set(cells.map { $0.item }).count }
-    private var total: Double { store.stallTotal(stall, day: day) }
-    private var arrived: Bool { store.isArrived(stall, day: day) }
-    private var noData: Bool { store.arrivalReport(day: day).noData.contains(stall) }
+    let row: EntryView.StallAgg
 
     var body: some View {
         HStack(spacing: 12) {
-            Glyph(char: stall, tint: Theme.amber)
+            Glyph(char: row.id, tint: Theme.amber, round: true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(stall)
+                Text(row.id)
                     .font(.body.weight(.semibold))
                     .lineLimit(1)
                 HStack(spacing: 5) {
-                    if noData {
+                    if row.noData {
                         tag("整条没录", Theme.ruby)
-                    } else if cells.isEmpty {
+                    } else if row.kinds == 0 {
                         tag("没有货", .secondary)
                     } else {
-                        Text("\(kinds) 种")
+                        Text("\(row.kinds) 种")
                             .font(.caption)
                             .foregroundColor(.secondary)
-                        if arrived { tag("已到齐", Theme.jade) }
+                        if row.arrived { tag("已到齐", Theme.jade) }
                     }
                 }
             }
             Spacer(minLength: 6)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(total > 0 ? fmtQty(total) : "—")
-                    .font(Theme.num(20, weight: .semibold))
-                    .foregroundColor(total > 0 ? Theme.amberDeep : Color(.tertiaryLabel))
+                Text(row.total > 0 ? fmtQty(row.total) : "—")
+                    .font(Theme.num(20, weight: .semibold)).monospacedDigit()
+                    .foregroundColor(row.total > 0 ? Theme.amberDeep : Color(.tertiaryLabel))
                 Text("斤")
                     .font(.caption2.weight(.semibold))
                     .foregroundColor(.secondary)
@@ -827,4 +1100,80 @@ struct StallRowView: View {
             .foregroundColor(color)
             .clipShape(Capsule())
     }
+}
+
+
+/// 「还差谁没到齐」清单：只列还没打勾的档口，一行一个圈，点完就消失
+struct MissingStallSheet: View {
+    let day: String
+    @EnvironmentObject var store: SortingStore
+    @Environment(\.dismiss) private var dismiss
+
+    private var info: ArrivalInfo { store.arrivalReport(day: day) }
+    private var missing: [String] {
+        info.expectedStalls.filter { !info.arrivedMarked.contains($0) }
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                if missing.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.system(size: 40))
+                            .foregroundColor(Theme.jade)
+                        Text("今天所有档口都到齐了")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 28)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+
+                ForEach(missing, id: \.self) { stall in
+                    HStack(spacing: 12) {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                store.toggleArrived(stall, day: day)
+                            }
+                        } label: {
+                            Image(systemName: "circle")
+                                .font(.system(size: 22))
+                                .foregroundColor(Color(.tertiaryLabel))
+                        }
+                        .buttonStyle(.borderless)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(stall)
+                                .font(.body.weight(.semibold))
+                                .foregroundColor(Theme.ink)
+                            Text("\(store.stallList(stall, day: day).count) 样 · \(fmtQty(store.stallTotal(stall, day: day))) 斤")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("还没到齐（\(missing.count)）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+
+/// 目录页顶部「今天 / 明天 / 后天」快捷段
+struct DayChip: Identifiable {
+    var key: String
+    var title: String
+    var date: Date
+    var id: String { key }
 }
