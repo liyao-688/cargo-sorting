@@ -288,77 +288,109 @@ struct QueryView: View {
     @ViewBuilder
     private func resultBody(_ r: QueryResult) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(r.title.isEmpty ? "查询结果" : r.title)
-                    .font(.headline)
-                    .foregroundColor(r.didMark ? Theme.jade : .primary)
-                Spacer()
-                Text(kindLabel(r.kind))
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-            }
-
-            if r.kind == .batch {
-                batchBody(r)
-            } else if r.kind == .arrival, let info = r.arrival {
-                arrivalBody(info)
-            } else if r.kind == .none {
-                Text("没有找到相关菜品或档口")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-            } else {
-                if r.kind == .weight {
-                    Text(r.approximate
-                         ? "没有正好「\(r.title)」的，下面是实际分配（最接近的排前）"
-                         : "\(r.rows.count) 家档口拿到这个数")
-                        .font(.subheadline)
-                        .foregroundColor(r.approximate ? Theme.amberDeep : .secondary)
-                } else {
-                    Text("合计：\(fmtQty(r.total)) 斤")
-                        .font(.subheadline.bold())
-                        .foregroundColor(Theme.amberDeep)
-                }
-                if r.rows.isEmpty {
-                    Text("没有匹配的记录")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                } else {
-                    Divider()
-                    ForEach(r.rows) { row in
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(row.name)
-                                .font(.body)
-                            if !row.note.isEmpty {
-                                // 备注跟数量同字号、带括号，现场一眼能看到第二笔
-                                Text(row.noteText)
-                                    .font(.body)
-                                    .foregroundColor(Theme.amberDeep)
-                            }
-                            Spacer()
-                            Text(row.text)
-                                .font(.body.bold())
-                        }
-                    }
-                }
-            }
-
+            resultHeader(r)
+            resultMain(r)
             if !r.nearby.isEmpty {
-                Divider()
-                Text("名字相近的菜品")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(r.nearby, id: \.self) { name in
-                            Button { send(name) } label: {
-                                Text(name)
-                                    .font(.subheadline)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(Color.amber.opacity(0.12))
-                                    .foregroundColor(Theme.amberDeep)
-                                    .clipShape(Capsule())
-                            }
+                nearbyRow(r)
+            }
+        }
+    }
+
+    private func resultHeader(_ r: QueryResult) -> some View {
+        HStack {
+            Text(r.title.isEmpty ? "查询结果" : r.title)
+                .font(.headline)
+                .foregroundColor(r.didMark ? Theme.jade : .primary)
+            Spacer()
+            Text(kindLabel(r.kind))
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func resultMain(_ r: QueryResult) -> some View {
+        if r.kind == .batch {
+            batchBody(r)
+        } else if r.kind == .arrival {
+            if let info = r.arrival {
+                arrivalBody(info)
+            }
+        } else if r.kind == .none {
+            Text("没有找到相关菜品或档口")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+        } else {
+            hintLine(r)
+            rowsBlock(r)
+        }
+    }
+
+    @ViewBuilder
+    private func hintLine(_ r: QueryResult) -> some View {
+        if r.kind == .weight {
+            let msg: String = r.approximate
+                ? "没有正好「\(r.title)」的，下面是实际分配（最接近的排前）"
+                : "\(r.rows.count) 家档口拿到这个数"
+            Text(msg)
+                .font(.subheadline)
+                .foregroundColor(r.approximate ? Theme.amberDeep : .secondary)
+        } else {
+            Text("合计：\(fmtQty(r.total)) 斤")
+                .font(.subheadline.bold())
+                .foregroundColor(Theme.amberDeep)
+        }
+    }
+
+    @ViewBuilder
+    private func rowsBlock(_ r: QueryResult) -> some View {
+        if r.rows.isEmpty {
+            Text("没有匹配的记录")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+        } else {
+            Divider()
+            ForEach(r.rows) { row in
+                rowLine(row)
+            }
+        }
+    }
+
+    private func rowLine(_ row: QueryRow) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(row.name)
+                .font(.body)
+            if !row.note.isEmpty {
+                // 备注跟数量同字号、带括号，现场一眼能看到第二笔
+                Text(row.noteText)
+                    .font(.body)
+                    .foregroundColor(Theme.amberDeep)
+            }
+            Spacer()
+            Text(row.text)
+                .font(.body.bold())
+        }
+    }
+
+    private func nearbyRow(_ r: QueryResult) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider()
+            Text("名字相近的菜品")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(r.nearby, id: \.self) { name in
+                        Button {
+                            send(name)
+                        } label: {
+                            Text(name)
+                                .font(.subheadline)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Theme.amber.opacity(0.12))
+                                .foregroundColor(Theme.amberDeep)
+                                .clipShape(Capsule())
                         }
                     }
                 }
