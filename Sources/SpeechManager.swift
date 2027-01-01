@@ -46,8 +46,14 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
     /// contextual：传入全部菜品+档口名，作为识别词表（内部去重、限量传入）
     /// 是否允许联网识别：联网版又准又快，没网时自动退回离线
-    /// 固定联网，用户不用选；本次运行中网络识别报错才临时降级，重启后回到联网
+    /// 固定联网，用户不用选；某一次网络识别失败只临时降级 20 秒，之后自动回到联网
     static var useOnline: Bool = true
+    /// 联网识别临时失败的时间窗：这之后自动恢复联网，别一次失败就整场都退到离线
+    private static var onlineBlockedUntil: Date? = nil
+    private var onlineNow: Bool {
+        if let until = SpeechManager.onlineBlockedUntil, until > Date() { return false }
+        return SpeechManager.useOnline
+    }
 
     func startListening(contextual: [String] = []) {
         // 上一次刚松手、还在收尾：先把它彻底结束，再开新一轮
@@ -62,9 +68,9 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             return
         }
         // 只有「纯离线」模式才要求设备支持离线识别；联网模式不拦
-        if !SpeechManager.useOnline && !recognizer.supportsOnDeviceRecognition {
-            errorMessage = "此设备不支持离线识别，已改用联网识别。"
-            SpeechManager.useOnline = true
+        if !onlineNow && !recognizer.supportsOnDeviceRecognition {
+            SpeechManager.onlineBlockedUntil = nil
+            errorMessage = "此设备不支持离线识别，已改回联网识别。"
         }
 
         SFSpeechRecognizer.requestAuthorization { status in
@@ -108,16 +114,18 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
         let req = SFSpeechAudioBufferRecognitionRequest()
         // 联网识别更快更准；断网时自动退回本机离线识别
-        req.requiresOnDeviceRecognition = !SpeechManager.useOnline
+        let online = onlineNow
+        req.requiresOnDeviceRecognition = !online
         req.shouldReportPartialResults = true
-        req.taskHint = SpeechManager.useOnline ? .dictation : .search
+        req.taskHint = .dictation
         if #available(iOS 16.0, *) {
             req.addsPunctuation = false          // 不自动加标点，便于按词匹配
         }
-        // 识别提示词：问句模板 + 当天在用的菜名档口，最多 100 条
-        // （离线识别对超长词表反而更差，所以限量并让高频词排前面）
-        let hints = ["到齐了吗", "货都到齐", "谁家要的", "哪个档口要的", "哪个档口",
-                     "多少斤", "几斤", "合计", "今天", "斤", "筐", "捆", "包", "箱", "袋"]
+        // 识别提示词：现场常说的整句问法 + 当天在用的菜名档口，最多 100 条
+        // （词表越长离线越差，所以限量并让整句问法排在最前面——整句最能把短问句掰正）
+        let hints = ["货齐了没有", "货齐了吗", "都到齐了吗", "到齐了没有", "齐了没有", "还差哪个", "谁还没到",
+                     "都到了吗", "谁家要的", "哪个档口要的", "哪个档口", "多少斤", "几斤", "合计",
+                     "今天", "斤", "筐", "捆", "包", "箱", "袋"]
         var words: [String] = []
         var seen = Set<String>()
         for w in contextual + hints where !w.isEmpty && !seen.contains(w) {
@@ -130,8 +138,11 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
         request = req
 
-        let format = inputNode.outputFormat(forBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        // 采样率为 0 说明音频通路还没就绪（插拔过蓝牙耳机最容易这样）：这时必须让系统用默认格式，
+        // 否则 tap 装不上、一句话都识别不出来，表现就是「按着说了却没反应」
+        let safeFormat: AVAudioFormat? = (hwFormat.sampleRate > 0 && hwFormat.channelCount > 0) ? hwFormat : nil
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: safeFormat) { [weak self] buffer, _ in
             req.append(buffer)
             // 音量条：每 5 帧采一次就够顺（约 10 次/秒），主线程只刷音量条那一小块
             guard let self = self else { return }
@@ -170,10 +181,11 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                     self.transcript = result.bestTranscription.formattedString
                 }
                 if error != nil {
-                    // 联网识别失败（没网 / 服务不可达）：自动退回离线，别让用户干等
-                    if SpeechManager.useOnline {
-                        SpeechManager.useOnline = false
-                        self.errorMessage = "网络识别不可用，已自动改用离线识别，再说一次即可。"
+                    // 联网识别失败（没网 / 服务一时不可达）：先退回离线让这句话别白说，
+                    // 但只降级 20 秒——以前一失败就整场都离线，后面识别就明显变差
+                    if SpeechManager.onlineBlockedUntil == nil && SpeechManager.useOnline {
+                        SpeechManager.onlineBlockedUntil = Date().addingTimeInterval(20)
+                        self.errorMessage = "网络识别一时不通，先用本机识别，再说一次即可。"
                         self.finalizeSession()
                         return
                     }
@@ -199,7 +211,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             return
         }
         request?.endAudio()
-        let wait: Double = SpeechManager.useOnline ? 0.3 : 0.5
+        let wait: Double = onlineNow ? 0.3 : 0.5
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             self?.finalizeSession()
         }
