@@ -116,9 +116,9 @@ struct QueryView: View {
                         consumedTranscript = t
                         SoundPlayer.shared.done()
                         send(t)
-                    } else if t.isEmpty && holdActive == false && consumedTranscript.isEmpty {
+                    } else if t.isEmpty {
                         // 一个字都没听清：给个明确反馈，别让人以为卡死了
-                        messages.append(ChatMessage(isUser: false, text: "没听清，再说一次", result: nil))
+                        messages.append(ChatMessage(isUser: false, text: "没听清，按住再说一次", result: nil))
                     }
                 }
             }
@@ -236,38 +236,23 @@ struct QueryView: View {
                     .foregroundColor(.secondary)
             }
 
-            VStack(spacing: 8) {
-                ForEach(examples, id: \.self) { ex in
-                    Button { send(ex) } label: {
-                        HStack(spacing: 9) {
-                            Image(systemName: "quote.bubble.fill")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(Theme.amber)
-                            Text(ex)
-                                .font(.subheadline)
-                                .foregroundColor(.primary)
-                            Spacer(minLength: 4)
-                            Image(systemName: "arrow.up.right")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(.secondary)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(Color(.systemBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
+            Button {
+                showHelp = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("不知道怎么问？看左上角的问号")
+                        .font(.system(size: 11, weight: .regular))
                 }
+                .foregroundColor(Theme.amberDeep.opacity(0.95))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(Theme.amber.opacity(0.10))
+                .clipShape(Capsule())
             }
+            .buttonStyle(.plain)
             .padding(.top, 2)
-
-            Text("联网识别，更快更准；没网时自动用本机识别，不会卡住")
-                .font(.caption)
-                .foregroundColor(.secondary)
         }
         .padding(.vertical, 18)
         .padding(.horizontal, 2)
@@ -281,9 +266,6 @@ struct QueryView: View {
                 // 卡片质感照旧（圆角、描边、阴影都留着），只是站到右边去
                 Spacer(minLength: 40)
                 VStack(alignment: .trailing, spacing: 6) {
-                    Text("你说")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundColor(Theme.amberDeep.opacity(0.9))
                     Text(m.text)
                         .font(.body)
                         .foregroundColor(.primary)
@@ -346,23 +328,23 @@ struct QueryView: View {
     private func avatarBottle() -> some View {
         let bodyW: CGFloat = 14
         let bodyH: CGFloat = 27
-        // 棕色玻璃的横向受光：左亮 → 右暗 → 最右一道反光
+        // 绿色玻璃瓶的横向受光：左亮 → 右暗 → 最右一道反光
         let glass = LinearGradient(
             gradient: Gradient(stops: [
-                .init(color: Color(red: 0.86, green: 0.50, blue: 0.20), location: 0.00),
-                .init(color: Color(red: 0.68, green: 0.35, blue: 0.11), location: 0.34),
-                .init(color: Color(red: 0.40, green: 0.18, blue: 0.05), location: 0.74),
-                .init(color: Color(red: 0.62, green: 0.32, blue: 0.11), location: 1.00)
+                .init(color: Color(red: 0.34, green: 0.74, blue: 0.45), location: 0.00),
+                .init(color: Color(red: 0.15, green: 0.53, blue: 0.30), location: 0.34),
+                .init(color: Color(red: 0.05, green: 0.26, blue: 0.14), location: 0.74),
+                .init(color: Color(red: 0.17, green: 0.57, blue: 0.33), location: 1.00)
             ]),
             startPoint: .leading, endPoint: .trailing
         )
         return ZStack {
-            // 脚下一层软散的影子：瓶子才像立着，不像贴片
+            // 脚下一层软散的影子：瓶子斜着放，影子就落在瓶底正下方（跟着倾斜往右挪一点）
             Ellipse()
-                .fill(Color.black.opacity(0.22))
-                .frame(width: 12, height: 2.6)
+                .fill(Color.black.opacity(0.20))
+                .frame(width: 11, height: 2.4)
                 .blur(radius: 1.6)
-                .offset(y: 15.0)
+                .offset(x: 5.6, y: 14.6)
 
             VStack(spacing: 0) {
                 // 皇冠盖：金属金，上亮下暗，腰上一道压痕
@@ -425,6 +407,8 @@ struct QueryView: View {
                     // 整瓶一层贴身投影，立体感的最后一笔
                     .shadow(color: Color.black.opacity(0.28), radius: 1.1, x: 0.7, y: 1.3)
             }
+            // 斜着放：瓶口朝右上，像随手搁在桌上
+            .rotationEffect(.degrees(-24))
         }
         .frame(width: 34, height: 34)
     }
@@ -535,7 +519,7 @@ struct QueryView: View {
         }
     }
 
-    /// 一行查询结果：右边带勾，点一下就是「这行分好了」（跟今日分货同一份数据）
+    /// 一行查询结果：右边带勾，点一下就是「这行已到」（跟今日已到货同一份数据）
     @ViewBuilder
     private func rowLine(_ r: QueryResult, _ row: QueryRow) -> some View {
         let names = pickNames(r, row)
@@ -568,7 +552,7 @@ struct QueryView: View {
                     .font(.body.bold())
                     .foregroundColor(done ? .secondary : .primary)
                 if done {
-                    Text("已分")
+                    Text("已到")
                         .font(.caption2)
                         .foregroundColor(Theme.jade)
                 }
@@ -689,7 +673,7 @@ struct QueryView: View {
                 }
                 Spacer()
                 if p?.done ?? false {
-                    Text("已分")
+                    Text("已到")
                         .font(.caption2)
                         .foregroundColor(Theme.jade)
                 }
@@ -699,7 +683,7 @@ struct QueryView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - 分货记录（收在输入栏上方）
+    // MARK: - 已到货记录（收在输入栏上方）
 
     @ViewBuilder
     private var picksBar: some View {
@@ -709,9 +693,9 @@ struct QueryView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "checklist")
                         .foregroundColor(Theme.amberDeep)
-                    Text("今日分货")
+                    Text("今日已到货")
                         .font(.subheadline.bold())
-                    Text("已分 \(s.done)/\(s.count) 笔 · 合计 \(fmtQty(s.total)) 斤")
+                    Text("已到 \(s.done)/\(s.count) 笔 · 合计 \(fmtQty(s.total)) 斤")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                     Spacer()
@@ -734,14 +718,14 @@ struct QueryView: View {
             List {
                 Section {
                     HStack {
-                        Text("已分 \(s.done)/\(s.count) 笔")
+                        Text("已到 \(s.done)/\(s.count) 笔")
                         Spacer()
                         Text("合计 \(fmtQty(s.total)) 斤")
                             .foregroundColor(Theme.amberDeep)
                     }
                     .font(.subheadline)
                     if s.done < s.count {
-                        Button("全部标为已分") { store.markAllPicksDone(day: day) }
+                        Button("全部标为已到") { store.markAllPicksDone(day: day) }
                             .font(.subheadline)
                     }
                 }
@@ -767,7 +751,7 @@ struct QueryView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("今日分货记录")
+            .navigationTitle("今日已到货记录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -1015,18 +999,54 @@ struct QueryView: View {
         NavigationView {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("能问什么").font(.headline)
+                    Text("试一句").font(.headline)
+                    Text("点一下就直接问，不用自己组织语言")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    VStack(spacing: 8) {
+                        ForEach(examples, id: \.self) { ex in
+                            Button {
+                                showHelp = false
+                                send(ex)
+                            } label: {
+                                HStack(spacing: 9) {
+                                    Image(systemName: "quote.bubble.fill")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundColor(Theme.amber)
+                                    Text(ex)
+                                        .font(.subheadline)
+                                        .foregroundColor(.primary)
+                                    Spacer(minLength: 4)
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundColor(.secondary)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .background(Color(.secondarySystemGroupedBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Text("能问什么").font(.headline).padding(.top, 4)
                     Text("· 说菜名（白菜）→ 各档口分别要多少\n"
                          + "· 说档口（冰2）→ 这个档口当日所有菜\n"
                          + "· 说「1斤的土豆哪个档口」→ 直接答是谁家要的\n"
-                         + "· 送货来了说「土豆三斤五斤三十斤」→ 每个规格各答一家，点一下就是已分好\n"
+                         + "· 送货来了说「土豆三斤五斤三十斤」→ 每个规格各答一家，点一下就是已到\n"
                          + "· 说「举3到齐了」→ 直接把该档口标成已到齐；说「货都到齐了吗」→ 查还差哪几个\n"
                          + "· 说「今天合计」→ 当日总斤数")
                         .font(.subheadline)
                     Text("用法").font(.headline)
                     Text("· 底部「按住 说话」松开即查询，说话时能看到音量条；点左下角键盘图标可以打字\n"
                          + "· 每条答复下面有「再听一遍」；播报的时候碰一下屏幕就立刻停\n"
-                         + "· 输入栏上方「今日分货」点开能看到当天每一笔记录，勾一下就标已分")
+                         + "· 输入栏上方「今日已到货」点开能看到当天每一笔记录，勾一下就标已到\n"
+                         + "· 档口名下面的圆圈勾满，就是整家货都到齐了，目录里同步显示")
                         .font(.subheadline)
                     Text("权限").font(.headline)
                     Text("首次使用请允许麦克风和语音识别。识别走联网（更准更快），没网时自动改用本机识别，不用手选。录入、查询、统计都在本机，不需要网。")
