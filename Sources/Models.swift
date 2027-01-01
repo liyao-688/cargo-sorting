@@ -303,6 +303,19 @@ final class SortingStore: ObservableObject {
     /// 所有有数据的日期（升序）
     var activeDays: [String] { days.filter { !$0.value.isEmpty }.keys.sorted() }
 
+    /// 分货记录的指纹：条数 + 已到笔数。目录页据此刷新「已到齐」，
+    /// 不和 dataSignature 混在一起，免得勾一下就带着统计页整页重算
+    var pickSignature: String {
+        var parts: [String] = []
+        parts.reserveCapacity(picks.count)
+        for key in picks.keys.sorted() {
+            let list = picks[key] ?? []
+            let done = list.filter { $0.done }.count
+            parts.append(key + ":" + String(list.count) + ":" + String(done))
+        }
+        return parts.joined(separator: "|")
+    }
+
     /// 最近一个（含未来日期）有数据的日子
     var latestDay: String? { activeDays.last }
 
@@ -516,14 +529,31 @@ final class SortingStore: ObservableObject {
 
     // MARK: - 到货核对
 
+    /// 分货记录里已经全部分完的档口：这家当天的货一笔不剩都到了
+    /// 目录里的「已到齐」要认这个，不用再让人手动勾一遍
+    func pickDoneStalls(_ day: String) -> Set<String> {
+        let list = picks[day] ?? []
+        guard !list.isEmpty else { return [] }
+        var allDone: [String: Bool] = [:]
+        for p in list {
+            allDone[p.stall] = (allDone[p.stall] ?? true) && p.done
+        }
+        return Set(allDone.filter { $0.value }.keys)
+    }
+
     func arrivedStalls(_ day: String) -> [String] {
-        (arrived[day] ?? []).sorted()
+        var set = Set(arrived[day] ?? [])
+        set.formUnion(pickDoneStalls(day))
+        return set.sorted()
     }
 
     func isArrived(_ stall: String, day: String) -> Bool {
-        (arrived[day] ?? []).contains(stall)
+        if (arrived[day] ?? []).contains(stall) { return true }
+        return pickDoneStalls(day).contains(stall)
     }
 
+    /// 勾/取消「已到齐」：分货记录跟着一起变，两边永远说的是同一件事
+    /// 标到齐 → 这家当天的分货全算已到；取消 → 全退回未到
     func setArrived(_ stall: String, day: String, on: Bool) {
         var list = arrived[day] ?? []
         if on {
@@ -532,6 +562,15 @@ final class SortingStore: ObservableObject {
             list.removeAll { $0 == stall }
         }
         arrived[day] = list
+
+        if var p = picks[day], !p.isEmpty {
+            var changed = false
+            for i in p.indices where p[i].stall == stall && p[i].done != on {
+                p[i].done = on
+                changed = true
+            }
+            if changed { picks[day] = p }
+        }
     }
 
     func toggleArrived(_ stall: String, day: String) {
@@ -824,22 +863,42 @@ final class SortingStore: ObservableObject {
             .max { $0.count < $1.count }
     }
 
+    /// 这句话是不是在问（而不是在下命令）。语音识别常把问句的尾巴吃掉，
+    /// 所以这里尽量宽：只要带一个疑问标记就算问，问句绝不执行打标
+    private static func isQuestion(_ raw: String) -> Bool {
+        let marks = ["吗", "呢", "没", "几", "多少", "谁", "哪", "什么", "啥", "怎", "?", "？", "不", "么"]
+        return marks.contains { raw.contains($0) }
+    }
+
     /// 判断是不是「打标」陈述句：true=标到齐，false=取消，nil=不是打标句。
     /// 关键点：用**原话**判断疑问语气（归一化会把「吗/呢」删掉，以前会把问句当成命令执行）
     private static func markQuery(raw: String, q: String) -> Bool? {
-        if raw.contains("吗") || raw.contains("?") || raw.contains("？") || raw.contains("呢")
-            || raw.contains("几") || raw.contains("多少") || raw.contains("有没有") { return nil }
-        if q.contains("没到齐") || q.contains("未到齐") || q.contains("取消到齐")
-            || q.contains("取消到货") || q.contains("没到") || q.contains("没来") { return false }
-        if q.contains("到齐") || q.contains("到了") || q.contains("到货") || q.contains("已到") { return true }
+        let plain = raw.trimmingCharacters(in: CharacterSet(charactersIn: "。.!！,， "))
+        // 1) 明确的取消：只有整句没有疑问语气时才算命令
+        let cancelKeys = ["没到齐", "未到齐", "取消到齐", "取消到货", "退回到齐"]
+        if cancelKeys.contains(where: { q.contains($0) }) {
+            return isQuestion(raw) ? nil : false
+        }
+        // 2) 末尾「没到 / 没来」这种陈述（「举3没到」）也算取消
+        let negTail = ["没到", "没来", "未到", "没送到", "没到货"]
+        if negTail.contains(where: { plain.hasSuffix($0) }) { return false }
+        // 3) 问句一律不打标：「货齐了没有」「举3到货了没」都只是问
+        if isQuestion(raw) { return nil }
+        // 4) 肯定陈述
+        if q.contains("到齐") || q.contains("到了") || q.contains("到货")
+            || q.contains("已到") || q.contains("齐了") { return true }
         return nil
     }
 
     /// 是不是在问到货情况（问句、陈述句都算）
+    /// 现场说法很杂：货齐了没 / 齐了没有 / 都到了吗 / 还差谁 / 谁还没到 / 够不够 …
     private static func arrivalQuery(_ raw: String, _ q: String) -> Bool {
-        let keys = ["到齐", "到货", "齐了", "缺货", "没到", "没来", "没送", "少货", "到没到"]
+        let keys = ["到齐", "到货", "齐了", "齐没", "齐不齐", "齐不", "没齐", "缺货", "没到", "没来", "没送",
+                    "少货", "到没到", "都到", "全到", "都来", "差谁", "差哪", "缺哪", "缺谁", "来齐",
+                    "齐吗", "收齐", "够不够", "还有谁", "谁没", "哪个没", "到完"]
         if keys.contains(where: { q.contains($0) }) { return true }
-        if raw.contains("齐") && (raw.contains("吗") || raw.contains("没") || raw.contains("?")) { return true }
+        // 只要句子里带个「齐」字，就当作到货核对——「货齐了没有」这种最短的口语全靠这一条兜住
+        if raw.contains("齐") || q.contains("齐") { return true }
         return false
     }
 
@@ -959,7 +1018,7 @@ final class SortingStore: ObservableObject {
                             item: item)
         let pending = rows.filter { !isArrived($0.name, day: day) }.map { $0.name }
         if rows.isEmpty {
-            r.tip = "今天没有「" + item + "」的分货记录"
+            r.tip = "今天没有「" + item + "」的到货记录"
         } else if pending.isEmpty {
             r.tip = "所有档口都已标到齐"
         } else {
