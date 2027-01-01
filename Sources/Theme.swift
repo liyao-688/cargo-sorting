@@ -1,31 +1,45 @@
 import SwiftUI
+import UIKit
 
-/// 统一视觉：炭墨 + 琥珀，圆角卡片、柔和阴影、圆体数字。
-/// 全部只用 iOS 15 就有的 API，老设备不掉。
+/// 统一视觉：炭墨 + 强调色，圆角卡片、柔和阴影、圆体数字。
+/// 强调色和页面底色可在「设置」里换；炭墨与深色自动互相适配（用动态色，不重建界面）
 enum Theme {
-    static let ink = Color(red: 0.12, green: 0.12, blue: 0.14)
-    static let amber = Color(red: 0.94, green: 0.47, blue: 0.13)
-    static let amberDeep = Color(red: 0.84, green: 0.31, blue: 0.06)
+    /// 主文字色：浅色下炭墨、深色下近白，跟着系统外观自己变
+    static var ink: Color {
+        adaptive(UIColor(red: 0.12, green: 0.12, blue: 0.14, alpha: 1),
+                 UIColor(white: 0.96, alpha: 1))
+    }
+    /// 强调色（默认琥珀），设置里可换
+    static var accent: Color { AppSettings.shared.accentStyle.main }
+    /// 旧名字全工程都在用，直接指向强调色，调用点一行都不用改
+    static var amber: Color { accent }
+    static var amberDeep: Color { AppSettings.shared.accentStyle.deep }
+
     static let jade = Color(red: 0.09, green: 0.60, blue: 0.41)
     static let ruby = Color(red: 0.85, green: 0.22, blue: 0.20)
 
     static let radius: CGFloat = 18
     static let pad: CGFloat = 14
 
-    static var amberGradient: LinearGradient {
-        LinearGradient(colors: [Color(red: 1.00, green: 0.64, blue: 0.27),
-                                Color(red: 0.92, green: 0.34, blue: 0.09)],
-                       startPoint: .topLeading,
-                       endPoint: .bottomTrailing)
+    /// 每页最底下那层柔和底色，设置里可换
+    static var pageBackground: LinearGradient {
+        let b = AppSettings.shared.backdropStyle
+        return LinearGradient(colors: [b.top, b.bottom], startPoint: .top, endPoint: .bottom)
     }
 
-    /// 首页主卡：琥珀 → 深琥珀，右下角带一点暖光
+    static var amberGradient: LinearGradient {
+        let a = AppSettings.shared.accentStyle
+        return LinearGradient(colors: [a.light, a.deep],
+                              startPoint: .topLeading,
+                              endPoint: .bottomTrailing)
+    }
+
+    /// 首页主卡：强调色亮 → 深，右下角带一点暖光
     static var heroGradient: LinearGradient {
-        LinearGradient(colors: [Color(red: 1.00, green: 0.60, blue: 0.22),
-                                Color(red: 0.93, green: 0.33, blue: 0.06),
-                                Color(red: 0.80, green: 0.24, blue: 0.05)],
-                       startPoint: .topLeading,
-                       endPoint: .bottomTrailing)
+        let a = AppSettings.shared.accentStyle
+        return LinearGradient(colors: [a.light, a.main, a.deep],
+                              startPoint: .topLeading,
+                              endPoint: .bottomTrailing)
     }
 
     static var inkGradient: LinearGradient {
@@ -65,6 +79,13 @@ extension View {
         modifier(CardStyle(padding: padding, fill: fill))
     }
 
+    /// 每页统一的渐变底：铺在最底层，卡片浮在上面
+    func pageBackdrop() -> some View {
+        self.background(
+            Theme.pageBackground.ignoresSafeArea()
+        )
+    }
+
     /// 小胶囊标签
     func pill(_ color: Color = Theme.amber) -> some View {
         self
@@ -92,7 +113,7 @@ struct StatTile: View {
                 .foregroundColor(gradient == nil ? .secondary : Color.white.opacity(0.85))
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(value)
-                    .font(Theme.num(24))
+                    .font(Theme.num(24)).monospacedDigit()
                     .foregroundColor(gradient == nil ? tint : .white)
                     .minimumScaleFactor(0.6)
                     .lineLimit(1)
