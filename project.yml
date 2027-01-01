@@ -26,8 +26,8 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: 货到分拣
-        CFBundleShortVersionString: "1.21"
-        CFBundleVersion: "21"
+        CFBundleShortVersionString: "1.22"
+        CFBundleVersion: "22"
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UILaunchScreen: {}
