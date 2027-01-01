@@ -8,6 +8,37 @@ workflows:
     scripts:
       - name: Install XcodeGen
         script: brew install xcodegen
+      - name: Generate app icon sizes
+        script: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          d = "Assets.xcassets/AppIcon.appiconset"
+          src = os.path.join(d, "icon-1024.png")
+          rows = [
+              ("20", "ipad", "1x", "20x20"), ("40", "ipad", "2x", "20x20"),
+              ("29", "ipad", "1x", "29x29"), ("58", "ipad", "2x", "29x29"),
+              ("40", "ipad", "1x", "40x40"), ("80", "ipad", "2x", "40x40"),
+              ("76", "ipad", "1x", "76x76"), ("152", "ipad", "2x", "76x76"),
+              ("167", "ipad", "2x", "83.5x83.5"),
+              ("40", "iphone", "2x", "20x20"), ("60", "iphone", "3x", "20x20"),
+              ("58", "iphone", "2x", "29x29"), ("87", "iphone", "3x", "29x29"),
+              ("80", "iphone", "2x", "40x40"), ("120", "iphone", "3x", "40x40"),
+              ("120", "iphone", "2x", "60x60"), ("180", "iphone", "3x", "60x60"),
+              ("1024", "ios-marketing", "1x", "1024x1024"),
+          ]
+          for px, _, _, _ in rows:
+              out = os.path.join(d, "icon-%s.png" % px)
+              if not os.path.exists(out):
+                  subprocess.run(["sips", "-z", px, px, src, "--out", out],
+                                 check=True, stdout=subprocess.DEVNULL)
+          doc = {"images": [{"filename": "icon-%s.png" % p, "idiom": i, "scale": s, "size": z}
+                            for p, i, s, z in rows],
+                 "info": {"author": "xcode", "version": 1}}
+          with open(os.path.join(d, "Contents.json"), "w") as fh:
+              json.dump(doc, fh, indent=2)
+          print("app icons:", len(rows))
+          PY
       - name: Generate Xcode project
         script: xcodegen generate
       - name: Build app (unsigned)
