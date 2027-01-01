@@ -11,6 +11,8 @@ struct EntryView: View {
     @State private var mode = 0
     @State private var search = ""
     @State private var showAdd = false
+    @State private var showAddItem = false
+    @State private var showItems = false
     @State private var showImporter = false
     @State private var pending: SortingStore.ImportPayload? = nil
     @State private var showConfirm = false
@@ -126,7 +128,14 @@ struct EntryView: View {
             : a.items.filter { $0.id.localizedCaseInsensitiveContains(search) }
         var base = a.stalls
         if !search.isEmpty {
-            base = base.filter { $0.id.localizedCaseInsensitiveContains(search) }
+            // 搜档口名能搜到；搜菜名也能搜到——这个档口今天要了这货，就把这一行提出来
+            let kw = search
+            let withItem = Set(store.cells(on: day)
+                .filter { $0.item.localizedCaseInsensitiveContains(kw) }
+                .map { $0.stall })
+            base = base.filter {
+                $0.id.localizedCaseInsensitiveContains(kw) || withItem.contains($0.id)
+            }
         }
         stallRows = onlyUnmarked ? base.filter { !$0.arrived } : base
     }
@@ -137,16 +146,10 @@ struct EntryView: View {
         // 有缓存就复用，避免每次刷新都把当天数据重新分组、排序一遍
         let a = agg ?? aggregate()
         return NavigationView {
-            // 两份列表都常驻：切「菜品 / 档口」只切透明度，不让系统对几十行做删除 + 插入
-            // 的 diff。以前一换数据源就整张表重建，顶上那张带日期选择器的卡也跟着重建，所以卡
-            ZStack {
-                listBody(a, tag: 0)
-                    .opacity(mode == 0 ? 1 : 0)
-                    .allowsHitTesting(mode == 0)
-                listBody(a, tag: 1)
-                    .opacity(mode == 1 ? 1 : 0)
-                    .allowsHitTesting(mode == 1)
-            }
+            // 只留一份列表（按档口）。以前「菜品 / 档口」在同页切换，系统得对几十行做整段
+            // 删除 + 插入，顶上那张带日期选择器的卡也跟着重建，怎么调都还是会顿一下。
+            // 现在菜品单独一页，主页的数据源永远不变，切换这件事直接不存在了。
+            listBody(a)
             .navigationTitle("目录")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
@@ -184,7 +187,12 @@ struct EntryView: View {
                     } label: {
                         Label("选择日期", systemImage: "calendar")
                     }
-                    Button { showAdd = true } label: { Label("新增", systemImage: "plus") }
+                    Menu {
+                        Button { showAdd = true } label: { Label("新增档口", systemImage: "storefront") }
+                        Button { showAddItem = true } label: { Label("新增菜品", systemImage: "leaf") }
+                    } label: {
+                        Label("新增", systemImage: "plus")
+                    }
                 }
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button { showImporter = true } label: { Label("导入表格", systemImage: "square.and.arrow.down") }
@@ -192,7 +200,14 @@ struct EntryView: View {
                 }
             }
             .sheet(isPresented: $showAdd) {
-                AddNameView(isItem: mode == 0)
+                AddNameView(isItem: false)
+            }
+            .sheet(isPresented: $showAddItem) {
+                AddNameView(isItem: true)
+            }
+            .sheet(isPresented: $showItems, onDismiss: { reload() }) {
+                ItemCatalogView(day: day)
+                    .environmentObject(store)
             }
             .sheet(isPresented: $showConfirm) {
                 if let payload = pending {
@@ -241,20 +256,20 @@ struct EntryView: View {
     }
 
 
-    /// 一份列表：tag 0 = 按菜品，tag 1 = 按档口。两份都常驻，切换只切透明度
-    private func listBody(_ a: DayAgg, tag: Int) -> some View {
+    /// 主页唯一的一份列表：按档口。数据源永远不变，所以不存在「切换卡顿」这回事
+    private func listBody(_ a: DayAgg) -> some View {
             List {
                 // 主卡：日期、总量、到齐环、三格小数字
                 Section {
-                    heroCard(a, tag: tag)
+                    heroCard(a)
                         .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 6, trailing: 16))
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                 }
 
-                // 日期 / 搜索 / 切换：合在一张卡里，不再三条白条堆着
+                // 日期 / 搜索 / 菜品入口：合在一张卡里，不再几条白条堆着
                 Section {
-                    topCard(tag: tag)
+                    topCard(a)
                         .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 2, trailing: 16))
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
@@ -270,38 +285,30 @@ struct EntryView: View {
                     }
                 }
 
-                if tag == 1 {
-                    Section {
-                        arrivalRow(a)
-                    }
+                Section {
+                    arrivalRow(a)
                 }
 
-                Section(header: Text(tag == 0 ? "菜品" : "档口")) {
-                    if tag == 0 {
-                        if itemRows.isEmpty { emptyRow(tag: tag) }
-                        ForEach(itemRows) { row in
-                            itemRow(row)
-                        }
-                    } else {
-                        if stallRows.isEmpty { emptyRow(tag: tag) }
-                        ForEach(stallRows) { row in
-                            HStack(spacing: 10) {
-                                // 行内点一下就打标，不用进详情
-                                Button {
-                                    store.toggleArrived(row.id, day: day)
-                                    reload()
-                                } label: {
-                                    Image(systemName: row.arrived
-                                          ? "checkmark.circle.fill" : "circle")
-                                        .font(.system(size: 22))
-                                        .foregroundColor(row.arrived
-                                                         ? Theme.jade : Color(.tertiaryLabel))
-                                }
-                                .buttonStyle(.borderless)
+                Section(header: Text(search.isEmpty ? "档口" : "档口 · 搜到 \(stallRows.count) 家")) {
+                    if stallRows.isEmpty { emptyRow() }
+                    ForEach(stallRows) { row in
+                        HStack(spacing: 10) {
+                            // 行内点一下就打标，不用进详情
+                            Button {
+                                SoundPlayer.shared.tap()
+                                store.toggleArrived(row.id, day: day)
+                                reload()
+                            } label: {
+                                Image(systemName: row.arrived
+                                      ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 22))
+                                    .foregroundColor(row.arrived
+                                                     ? Theme.jade : Color(.tertiaryLabel))
+                            }
+                            .buttonStyle(.borderless)
 
-                                NavigationLink(destination: StallDetailView(stall: row.id, day: day)) {
-                                    StallRowView(row: row)
-                                }
+                            NavigationLink(destination: StallDetailView(stall: row.id, day: day)) {
+                                StallRowView(row: row)
                             }
                         }
                     }
@@ -319,8 +326,8 @@ struct EntryView: View {
 
     // MARK: - 首页组件
 
-    /// 顶部操作卡：日期 + 搜索 + 视图切换，一张卡装完
-    private func topCard(tag: Int) -> some View {
+    /// 顶部操作卡：日期 + 搜索 + 菜品入口，一张卡装完
+    private func topCard(_ a: DayAgg) -> some View {
         VStack(spacing: 11) {
             HStack(spacing: 8) {
                 Image(systemName: "calendar")
@@ -343,7 +350,7 @@ struct EntryView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.secondary)
-                TextField(tag == 0 ? "搜索菜品" : "搜索档口", text: $search)
+                TextField("搜档口，也能搜菜品", text: $search)
                     .textFieldStyle(.plain)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
@@ -358,7 +365,38 @@ struct EntryView: View {
                 }
             }
 
-            modeSwitch
+            // 菜品不再挤在这张列表里切换，改成单独一页：点进来才建，主页永远只吃一份数据
+            Button {
+                showItems = true
+            } label: {
+                HStack(spacing: 9) {
+                    ZStack {
+                        Circle()
+                            .fill(Theme.jade.opacity(0.14))
+                            .frame(width: 26, height: 26)
+                        Image(systemName: "leaf.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Theme.jade)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("按菜品看")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(Theme.ink)
+                        Text("\(a.items.count) 样菜 · 合计 \(fmtQty(a.total)) 斤")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(Color(.tertiaryLabel))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(Color(.tertiarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+            .buttonStyle(.plain)
         }
         .padding(12)
         .background(Color(.secondarySystemGroupedBackground))
@@ -415,14 +453,14 @@ struct EntryView: View {
     }
 
     /// 顶部主卡
-    private func heroCard(_ a: DayAgg, tag: Int) -> some View {
+    private func heroCard(_ a: DayAgg) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(shortDay(day))
                         .font(.footnote.weight(.semibold))
                         .foregroundColor(.white.opacity(0.8))
-                    Text(tag == 0 ? "菜品目录" : "档口到货")
+                    Text("档口到货")
                         .font(.system(size: 25, weight: .bold, design: .rounded))
                         .foregroundColor(.white)
                     Text(a.count > 0
@@ -436,12 +474,14 @@ struct EntryView: View {
                 arrivalRing(a)
             }
 
-            HStack(spacing: 0) {
-                heroStat("菜品", "\(store.allItems.count)")
-                heroDivider
-                heroStat("档口", "\(store.allStalls.count)")
-                heroDivider
-                heroStat("未到齐", "\(max(a.report.expectedStalls.count - a.marked, 0))")
+            if settings.showStats {
+                HStack(spacing: 0) {
+                    heroStat("菜品", "\(store.allItems.count)")
+                    heroDivider
+                    heroStat("档口", "\(store.allStalls.count)")
+                    heroDivider
+                    heroStat("未到齐", "\(max(a.report.expectedStalls.count - a.marked, 0))")
+                }
             }
         }
         .padding(18)
@@ -647,12 +687,12 @@ struct EntryView: View {
         c.unit.isEmpty ? fmtQty(c.qty) + " 斤" : fmtQty(c.qty) + c.unit
     }
 
-    private func emptyRow(tag: Int) -> some View {
+    private func emptyRow() -> some View {
         VStack(spacing: 10) {
             Image(systemName: "tray")
                 .font(.system(size: 30, weight: .light))
                 .foregroundColor(Theme.amber.opacity(0.75))
-            Text(tag == 0 ? "这天还没有菜品数据" : "这天还没有档口数据")
+            Text(search.isEmpty ? "这天还没有档口数据" : "没有搜到「\(search)」")
                 .font(.subheadline.weight(.semibold))
             Text("左上「导入表格」批量写入，或右上「+」逐个新增")
                 .font(.caption)
@@ -1148,6 +1188,7 @@ struct MissingStallSheet: View {
                 ForEach(missing, id: \.self) { stall in
                     HStack(spacing: 12) {
                         Button {
+                            SoundPlayer.shared.tap()
                             withAnimation(.easeInOut(duration: 0.15)) {
                                 store.toggleArrived(stall, day: day)
                             }
@@ -1181,6 +1222,176 @@ struct MissingStallSheet: View {
             }
         }
         .navigationViewStyle(.stack)
+    }
+}
+
+/// 菜品页：目录里的菜品清单单独成一页。
+/// 好处很直接——主页那份列表永远只有「档口」一种数据源，不再有切换，也就不存在切换卡顿。
+/// 点一行展开，就能把这家货的各档口挨个勾成「已到齐」。
+struct ItemCatalogView: View {
+    @EnvironmentObject var store: SortingStore
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var settings = AppSettings.shared
+    let day: String
+
+    @State private var search = ""
+    @State private var expandedItem: String? = nil
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.secondary)
+                        TextField("搜菜名", text: $search)
+                            .textFieldStyle(.plain)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        if !search.isEmpty {
+                            Button { search = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                } footer: {
+                    Text("点一行展开，勾一下＝这家档口的货到齐了；勾完目录里那家会显示「已到齐」")
+                        .font(.footnote)
+                }
+
+                Section(header: Text("菜品 · \(rows.count) 样")) {
+                    if rows.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "tray")
+                                .font(.system(size: 28, weight: .light))
+                                .foregroundColor(Theme.jade.opacity(0.7))
+                            Text(search.isEmpty ? "这天还没有菜品数据" : "没有搜到「\(search)」")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 26)
+                    }
+                    ForEach(rows) { row in
+                        VStack(alignment: .leading, spacing: 0) {
+                            Button {
+                                let same = expandedItem == row.id
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    expandedItem = same ? nil : row.id
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    ItemRowView(row: row)
+                                    if row.stalls > 0 {
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 11, weight: .bold))
+                                            .foregroundColor(Color(.tertiaryLabel))
+                                            .rotationEffect(.degrees(expandedItem == row.id ? 180 : 0))
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if expandedItem == row.id {
+                                panel(item: row.id)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("菜品")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    // MARK: - 数据
+
+    private var rows: [EntryView.ItemAgg] {
+        let cells = store.cells(on: day)
+        let arrivedSet = Set(store.arrivedStalls(day))
+        var byItem: [String: [Cell]] = [:]
+        for c in cells { byItem[c.item, default: []].append(c) }
+        var out: [EntryView.ItemAgg] = []
+        out.reserveCapacity(byItem.count)
+        for (item, list) in byItem {
+            let names = Set(list.map { $0.stall })
+            var arrived = 0
+            for n in names where arrivedSet.contains(n) { arrived += 1 }
+            let total = list.filter { $0.unit.isEmpty }.reduce(0) { $0 + $1.foodQty }
+            out.append(EntryView.ItemAgg(id: item, stalls: names.count, arrived: arrived, total: total))
+        }
+        var pos: [String: Int] = [:]
+        for (i, n) in store.allItems.enumerated() { pos[n] = i }
+        out.sort { (pos[$0.id] ?? Int.max, $0.id) < (pos[$1.id] ?? Int.max, $1.id) }
+        if !search.isEmpty {
+            out = out.filter { $0.id.localizedCaseInsensitiveContains(search) }
+        }
+        return out
+    }
+
+    private func cells(of item: String) -> [Cell] {
+        let list = store.cells(on: day).filter { $0.item == item }
+        var pos: [String: Int] = [:]
+        for (i, n) in store.allStalls.enumerated() { pos[n] = i }
+        return list.sorted { (pos[$0.stall] ?? Int.max, $0.stall) < (pos[$1.stall] ?? Int.max, $1.stall) }
+    }
+
+    private func panel(item: String) -> some View {
+        let list = cells(of: item)
+        return VStack(alignment: .leading, spacing: 9) {
+            Text(list.isEmpty ? "今天没有档口要这货" : "勾一下＝这家档口货已到齐")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            ForEach(list.indices, id: \.self) { i in
+                let c = list[i]
+                HStack(spacing: 9) {
+                    Button {
+                        SoundPlayer.shared.tap()
+                        store.toggleArrived(c.stall, day: day)
+                        // 这货的最后一家也勾上了：面板自己收回去，省得手动点
+                        if settings.autoCollapse,
+                           cells(of: item).allSatisfy({ store.isArrived($0.stall, day: day) }) {
+                            withAnimation(.easeInOut(duration: 0.16)) { expandedItem = nil }
+                        }
+                    } label: {
+                        Image(systemName: store.isArrived(c.stall, day: day)
+                              ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 20))
+                            .foregroundColor(store.isArrived(c.stall, day: day)
+                                             ? Theme.jade : Color(.tertiaryLabel))
+                    }
+                    .buttonStyle(.borderless)
+
+                    Text(c.stall)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(store.isArrived(c.stall, day: day) ? .secondary : .primary)
+                    if !c.note.isEmpty {
+                        Text("（备注：\(c.note)）")
+                            .font(.subheadline)
+                            .foregroundColor(Theme.amberDeep)
+                    }
+                    Spacer(minLength: 6)
+                    Text(c.unit.isEmpty ? fmtQty(c.qty) + " 斤" : fmtQty(c.qty) + c.unit)
+                        .font(Theme.num(16, weight: .semibold)).monospacedDigit()
+                        .foregroundColor(Theme.amberDeep)
+                }
+            }
+        }
+        .padding(.leading, 50)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
     }
 }
 
