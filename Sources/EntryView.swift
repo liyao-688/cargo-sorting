@@ -24,6 +24,9 @@ struct EntryView: View {
     @State private var showMissing = false
     /// 算好的当日汇总：只在换日期 / 数据变了 / 勾了到齐时重算，body 刷新直接复用
     @State private var agg: DayAgg? = nil
+    /// 列表真正渲染的行（筛选结果）：切「菜品 / 档口」时不用再算一遍，直接换数组
+    @State private var itemRows: [ItemAgg] = []
+    @State private var stallRows: [StallAgg] = []
 
     private var day: String { SortingStore.dayKey(of: date) }
 
@@ -109,15 +112,23 @@ struct EntryView: View {
                       stalls: stalls)
     }
 
-    private func filteredItems(_ a: DayAgg) -> [ItemAgg] {
-        guard !search.isEmpty else { return a.items }
-        return a.items.filter { $0.id.localizedCaseInsensitiveContains(search) }
+    /// 重算汇总 + 刷新列表行，一次搞定（勾完到齐、换日期、导入完都走它）
+    private func reload() {
+        let a = aggregate()
+        agg = a
+        refreshRows(a)
     }
 
-    private func filteredStalls(_ a: DayAgg) -> [StallAgg] {
+    /// 筛选只在这里算一次，body 里直接读缓存数组
+    private func refreshRows(_ a: DayAgg) {
+        itemRows = search.isEmpty
+            ? a.items
+            : a.items.filter { $0.id.localizedCaseInsensitiveContains(search) }
         var base = a.stalls
-        if !search.isEmpty { base = base.filter { $0.id.localizedCaseInsensitiveContains(search) } }
-        return onlyUnmarked ? base.filter { !$0.arrived } : base
+        if !search.isEmpty {
+            base = base.filter { $0.id.localizedCaseInsensitiveContains(search) }
+        }
+        stallRows = onlyUnmarked ? base.filter { !$0.arrived } : base
     }
 
     var body: some View { content() }
@@ -161,20 +172,18 @@ struct EntryView: View {
 
                 Section(header: Text(mode == 0 ? "菜品" : "档口")) {
                     if mode == 0 {
-                        if filteredItems(a).isEmpty { emptyRow }
-                        ForEach(filteredItems(a)) { row in
+                        if itemRows.isEmpty { emptyRow }
+                        ForEach(itemRows) { row in
                             itemRow(row)
                         }
                     } else {
-                        if filteredStalls(a).isEmpty { emptyRow }
-                        ForEach(filteredStalls(a)) { row in
+                        if stallRows.isEmpty { emptyRow }
+                        ForEach(stallRows) { row in
                             HStack(spacing: 10) {
                                 // 行内点一下就打标，不用进详情
                                 Button {
-                                    withAnimation(.easeInOut(duration: 0.15)) {
-                                        store.toggleArrived(row.id, day: day)
-                                        agg = aggregate()
-                                    }
+                                    store.toggleArrived(row.id, day: day)
+                                    reload()
                                 } label: {
                                     Image(systemName: row.arrived
                                           ? "checkmark.circle.fill" : "circle")
@@ -208,10 +217,12 @@ struct EntryView: View {
                     didInitDate = true
                     date = store.date(forDay: store.defaultDay)
                 }
-                agg = aggregate()
+                reload()
             }
-            .onChange(of: day) { _ in agg = aggregate() }
-            .onChange(of: store.dataSignature) { _ in agg = aggregate() }
+            .onChange(of: day) { _ in reload() }
+            .onChange(of: store.dataSignature) { _ in reload() }
+            .onChange(of: search) { _ in if let a = agg { refreshRows(a) } }
+            .onChange(of: onlyUnmarked) { _ in if let a = agg { refreshRows(a) } }
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     Menu {
@@ -283,7 +294,7 @@ struct EntryView: View {
             }
         }
         .navigationViewStyle(.stack)
-        .sheet(isPresented: $showMissing, onDismiss: { agg = aggregate() }) {
+        .sheet(isPresented: $showMissing, onDismiss: { reload() }) {
             MissingStallSheet(day: day)
                 .environmentObject(store)
         }
@@ -291,7 +302,7 @@ struct EntryView: View {
 
     // MARK: - 首页组件
 
-    /// 顶部操作卡：日期 + 今天/明天/后天 + 搜索 + 视图切换，一张卡装完
+    /// 顶部操作卡：日期 + 搜索 + 视图切换，一张卡装完
     private var topCard: some View {
         VStack(spacing: 11) {
             HStack(spacing: 8) {
@@ -302,28 +313,9 @@ struct EntryView: View {
                     .datePickerStyle(.compact)
                     .labelsHidden()
                 Spacer(minLength: 4)
-            }
-
-            // 预录明天、后天是日常操作，别让人去翻日历
-            HStack(spacing: 6) {
-                ForEach(dayShortcuts) { item in
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.15)) { date = item.date }
-                    } label: {
-                        Text(item.title)
-                            .font(.system(size: 12, weight: day == item.key ? .bold : .medium))
-                            .foregroundColor(day == item.key ? .white : Theme.ink.opacity(0.7))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .fill(day == item.key
-                                          ? AnyShapeStyle(Theme.amberGradient)
-                                          : AnyShapeStyle(Color(.tertiarySystemGroupedBackground)))
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
+                Text(weekdayText(of: date))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.secondary)
             }
 
             Rectangle()
@@ -357,14 +349,9 @@ struct EntryView: View {
         .shadow(color: Color.black.opacity(0.05), radius: 10, x: 0, y: 4)
     }
 
-    /// 今天 / 明天 / 后天 三个快捷日期
-    private var dayShortcuts: [DayChip] {
-        let cal = Calendar.current
-        let names = ["今天", "明天", "后天"]
-        return (0..<3).map { i in
-            let d = cal.date(byAdding: .day, value: i, to: Date()) ?? Date()
-            return DayChip(key: SortingStore.dayKey(of: d), title: names[i], date: d)
-        }
+    /// 右上角的「星期几」提示：日期选择器只显示月日，补一句让人不用心算
+    private func weekdayText(of d: Date) -> String {
+        weekdayFormatter.string(from: d)
     }
 
     /// 还差谁没到齐：一条横幅，点进去只剩没到齐的档口，一路打勾
@@ -501,7 +488,9 @@ struct EntryView: View {
 
     private func segmentButton(_ title: String, _ tag: Int) -> some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.2)) { mode = tag }
+            // 只换数据、不给整张列表做插入/删除动画：
+            // 以前这里包了 withAnimation，等于让系统给几十上百行播动画，切一次卡一次
+            if mode != tag { mode = tag }
         } label: {
             Text(title)
                 .font(.subheadline.weight(.semibold))
@@ -589,10 +578,8 @@ struct EntryView: View {
                 let c = list[i]
                 HStack(spacing: 9) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            store.toggleArrived(c.stall, day: day)
-                            agg = aggregate()
-                        }
+                        store.toggleArrived(c.stall, day: day)
+                        reload()
                     } label: {
                         Image(systemName: store.isArrived(c.stall, day: day)
                               ? "checkmark.circle.fill" : "circle")
@@ -1180,10 +1167,10 @@ struct MissingStallSheet: View {
     }
 }
 
-/// 目录页顶部「今天 / 明天 / 后天」快捷段
-struct DayChip: Identifiable {
-    var key: String
-    var title: String
-    var date: Date
-    var id: String { key }
-}
+/// 「1月2日 周五」的格式化器：建一次就够，别每帧新建
+private let weekdayFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "zh_CN")
+    f.dateFormat = "M月d日 EEEE"
+    return f
+}()
