@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 
 /// 系统设置：外观、页面底色、强调色、语音、数据、关于
 /// 改哪一项当场就生效（各页都在观察 AppSettings），不用重启
@@ -19,6 +20,7 @@ struct SettingsView: View {
                     backdropCard
                     accentCard
                     speechCard
+                    interactionCard
                     dataCard
                     aboutCard
                 }
@@ -189,6 +191,17 @@ struct SettingsView: View {
             }
             .tint(Theme.accent)
 
+            Toggle(isOn: Binding(get: { s.concise },
+                                 set: { s.concise = $0 })) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("只播结论").font(.subheadline.weight(.medium))
+                    Text("忙的时候只听一句「还差两家」，详细清单留在屏幕上看")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .tint(Theme.accent)
+
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("播报语速").font(.subheadline.weight(.medium))
@@ -203,6 +216,74 @@ struct SettingsView: View {
                     segButton("快", s.speakRate == 2) { s.speakRate = 2 }
                 }
             }
+
+            Button {
+                speakSample()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "play.circle.fill")
+                    Text("试听这句")
+                    Spacer()
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(Theme.accent)
+                .padding(.vertical, 9)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity)
+                .background(Theme.accent.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+        .card()
+    }
+
+    /// 交互：手感上的几项，跟视觉无关但用起来差别很大
+    private var interactionCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            RowLabel(title: "交互", symbol: "hand.tap.fill")
+
+            Toggle(isOn: Binding(get: { s.haptics },
+                                 set: {
+                                     s.haptics = $0
+                                     if $0 { SoundPlayer.shared.tap() }
+                                 })) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("打勾轻震").font(.subheadline.weight(.medium))
+                    Text("勾「已到齐」时手上有一记轻震，不用低头确认")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .tint(Theme.accent)
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("勾完自动收起").font(.subheadline.weight(.medium))
+                    Text("菜品页里，一样菜的最后一家勾上后，展开的面板自己收回去")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(get: { s.autoCollapse },
+                                         set: { s.autoCollapse = $0 }))
+                    .labelsHidden()
+                    .tint(Theme.accent)
+            }
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("顶部显示统计").font(.subheadline.weight(.medium))
+                    Text("关掉后每页顶部少一块数字条，屏幕更干净")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(get: { s.showStats },
+                                         set: { s.showStats = $0 }))
+                    .labelsHidden()
+                    .tint(Theme.accent)
+            }
         }
         .card()
     }
@@ -210,6 +291,13 @@ struct SettingsView: View {
     private var dataCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             RowLabel(title: "数据", symbol: "internaldrive.fill", tint: Theme.ruby)
+
+            HStack(spacing: 8) {
+                dataTile("\(store.activeDays.count)", "天有数据")
+                dataTile("\(totalRecords)", "条记录")
+                dataTile("\(store.allStalls.count)", "个档口")
+            }
+
             HStack {
                 Text("今天已有记录")
                 Spacer()
@@ -256,6 +344,22 @@ struct SettingsView: View {
         .card()
     }
 
+    /// 数据卡里的三格小数字
+    private func dataTile(_ value: String, _ title: String) -> some View {
+        VStack(spacing: 2) {
+            Text(value)
+                .font(Theme.num(18, weight: .bold)).monospacedDigit()
+                .foregroundColor(Theme.ink)
+            Text(title)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 9)
+        .background(Color(.tertiarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+    }
+
     private var aboutCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             RowLabel(title: "关于", symbol: "info.circle.fill")
@@ -281,6 +385,26 @@ struct SettingsView: View {
                 .tint(Theme.accent)
             }
             .font(.subheadline)
+
+            Button {
+                s.resetAll()
+                show("已恢复默认设置")
+            } label: {
+                HStack {
+                    Image(systemName: "arrow.counterclockwise")
+                    Text("恢复默认设置")
+                    Spacer()
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(Theme.ink.opacity(0.8))
+                .padding(.vertical, 9)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity)
+                .background(Color(.tertiarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
             Text("货到分拣 · 数据都存在本机，录货查询不依赖网络")
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
@@ -311,6 +435,16 @@ struct SettingsView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
             withAnimation(.easeIn(duration: 0.2)) { toast = nil }
         }
+    }
+
+    /// 试听：用当前的语速和音色说一句真正会用到的回答
+    private func speakSample() {
+        SpeechManager.preview.speak("举三这家的土豆已经到齐，还差两家没来。")
+    }
+
+    /// 本机一共多少条记录（数据卡里给个总账）
+    private var totalRecords: Int {
+        store.activeDays.reduce(0) { $0 + store.cells(on: $1).count }
     }
 
     private var versionText: String {
