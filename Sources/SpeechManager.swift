@@ -264,16 +264,24 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         synthesizer.speak(utterance)
     }
 
-    /// 本机能用的最好中文音色：增强/优质 > 默认
+    /// 本机能用的最好中文音色：优质(16+) / 增强 / 默认
     private static var cachedVoice: AVSpeechSynthesisVoice? = nil
     private static func bestChineseVoice() -> AVSpeechSynthesisVoice? {
         if let c = cachedVoice { return c }
         let zh = AVSpeechSynthesisVoice.speechVoices().filter {
             $0.language.hasPrefix("zh")
         }
-        let pick = zh.first { $0.quality == .premium }
-            ?? zh.first { $0.quality == .enhanced }
-            ?? AVSpeechSynthesisVoice(language: "zh-CN")
+        var pick: AVSpeechSynthesisVoice?
+        // premium 音色只有 iOS 16 以上才有，iOS 15 里写 .premium 会直接编译不过
+        if #available(iOS 16.0, *) {
+            pick = zh.first { $0.quality == .premium }
+        }
+        if pick == nil {
+            pick = zh.first { $0.quality == .enhanced }
+        }
+        if pick == nil {
+            pick = AVSpeechSynthesisVoice(language: "zh-CN")
+        }
         cachedVoice = pick
         return pick
     }
