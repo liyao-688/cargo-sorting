@@ -1019,9 +1019,19 @@ struct Glyph: View {
                                startPoint: .topLeading,
                                endPoint: .bottomTrailing)
             )
-            .clipShape(round
-                       ? AnyShape(Circle())
-                       : AnyShape(RoundedRectangle(cornerRadius: 11, style: .continuous)))
+            .clipShape(GlyphShape(round: round))
+    }
+}
+
+/// iOS 15 没有 AnyShape，自己做一个「方形 / 圆形」可切换的形状
+struct GlyphShape: Shape {
+    var round: Bool
+
+    func path(in rect: CGRect) -> Path {
+        if round {
+            return Circle().path(in: rect)
+        }
+        return RoundedRectangle(cornerRadius: 11, style: .continuous).path(in: rect)
     }
 }
 
