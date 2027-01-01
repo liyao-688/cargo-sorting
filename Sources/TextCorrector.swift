@@ -15,6 +15,9 @@ enum TextCorrector {
         guard !text.isEmpty else { return text }
         // 联网识别会顺手加标点，先把标点去掉再纠错/匹配
         var s = stripPunctuation(text)
+        // 分数要在去标点之前转：识别爱把「六分之五」写成 5/6，
+        // 后面查询归一化会把斜杠当标点删掉，句子就变成「56」了
+        s = fixFractions(s)
         s = fixHalves(s)
         s = fixUnits(s)
         s = fixIntentWords(s)
@@ -42,6 +45,71 @@ enum TextCorrector {
         var out = s
         for item in halfTable { out = out.replacingOccurrences(of: item.0, with: item.1) }
         return out
+    }
+
+    // MARK: - 分数：六分之五 / 5/6 / 六分之5
+
+    /// 识别把「六分之五」写成 5/6 时，播报会念成「五杠六」、查询归一化又会把斜杠当标点删成 56。
+    /// 这里统一收回中文分数写法：5/6 → 六分之五，「六分之5」→ 六分之五。
+    /// 后面查询阶段再由 SortingStore.fractionValue 换算成小数去对货单。
+    static func fixFractions(_ s: String) -> String {
+        let c = Array(s)
+        // 只认阿拉伯数字：Character.isNumber 对「五」「两」也是 true，
+        // 用它会把「六分之五」当成「数字分之数字」，改出「六分之零」
+        func isADigit(_ ch: Character) -> Bool { ch >= "0" && ch <= "9" }
+        var out = ""
+        var i = 0
+        while i < c.count {
+            // A/B（A、B 都是阿拉伯数字）
+            var j = i
+            while j < c.count, isADigit(c[j]) { j += 1 }
+            if j > i, j < c.count, "/／÷∕⁄".contains(c[j]) {
+                var k = j + 1
+                while k < c.count, isADigit(c[k]) { k += 1 }
+                if k > j + 1, j - i <= 3, k - j - 1 <= 3 {
+                    let a = String(c[i..<j]), b = String(c[(j + 1)..<k])
+                    // 5/6 = 六分之五：分母（后一个）说在前
+                    out += cnNumber(Int(b) ?? 0) + "分之" + cnNumber(Int(a) ?? 0)
+                    i = k
+                    continue
+                }
+            }
+            if j > i { out += String(c[i..<j]); i = j; continue }
+
+            // 「六分之5」：分之后面跟着阿拉伯数字，换成中文
+            if c[i] == "分", i + 2 < c.count, c[i + 1] == "之", isADigit(c[i + 2]) {
+                var k = i + 2
+                while k < c.count, isADigit(c[k]) { k += 1 }
+                out += "分之" + cnNumber(Int(String(c[(i + 2)..<k])) ?? 0)
+                i = k
+                continue
+            }
+            out.append(c[i])
+            i += 1
+        }
+        return out
+    }
+
+    /// 数字转中文读法（分数用，最大到千位）：5 → 五、12 → 十二、100 → 一百
+    static func cnNumber(_ v: Int) -> String {
+        let digits = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+        if v <= 0 { return "零" }
+        if v < 10 { return digits[v] }
+        if v < 20 { return "十" + (v % 10 == 0 ? "" : digits[v % 10]) }
+        if v < 100 {
+            let t = v / 10, o = v % 10
+            return digits[t] + "十" + (o == 0 ? "" : digits[o])
+        }
+        if v < 1000 {
+            let h = v / 100, rest = v % 100
+            var out = digits[h] + "百"
+            if rest == 0 { return out }
+            if rest < 10 { return out + "零" + digits[rest] }
+            out += (rest / 10 == 0 ? "" : digits[rest / 10] + "十")
+            if rest % 10 != 0 { out += digits[rest % 10] }
+            return out
+        }
+        return String(v)
     }
 
     // MARK: - 单位同音
