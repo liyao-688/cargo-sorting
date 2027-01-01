@@ -155,6 +155,19 @@ final class AppSettings: ObservableObject {
     }
     /// 打开 App 默认停在哪个页面：0 目录 1 查询 2 统计 3 分析
     @Published var launchTab: Int { didSet { save("set.launch", launchTab) } }
+    /// 勾「已到齐」时轻震一下
+    @Published var haptics: Bool {
+        didSet {
+            save("set.haptics", haptics)
+            SoundPlayer.haptics = haptics
+        }
+    }
+    /// 播报只讲结论一句：现场忙的时候不想听一长串
+    @Published var concise: Bool { didSet { save("set.concise", concise) } }
+    /// 菜品页勾完一家，展开的面板自动收起
+    @Published var autoCollapse: Bool { didSet { save("set.collapse", autoCollapse) } }
+    /// 顶部统计条（数字那几格）显不显示
+    @Published var showStats: Bool { didSet { save("set.stats", showStats) } }
 
     /// 只为了让各页重绘：任何设置一变就 +1
     @Published private(set) var revision: Int = 0
@@ -172,8 +185,27 @@ final class AppSettings: ObservableObject {
         speakRate = d.object(forKey: "set.rate") as? Int ?? 1
         sfx = d.object(forKey: "set.sfx") as? Bool ?? true
         launchTab = d.object(forKey: "set.launch") as? Int ?? 0
+        haptics = d.object(forKey: "set.haptics") as? Bool ?? true
+        concise = d.object(forKey: "set.concise") as? Bool ?? false
+        autoCollapse = d.object(forKey: "set.collapse") as? Bool ?? false
+        showStats = d.object(forKey: "set.stats") as? Bool ?? true
         // 启动时把设置同步给音效（识别固定走联网，没网自动兜底离线）
         SoundPlayer.enabled = sfx
+        SoundPlayer.haptics = haptics
+    }
+
+    /// 一键回到出厂状态：外观、底色、强调色、语音、交互全归位，数据一条不动
+    func resetAll() {
+        backdrop = 0
+        accent = 0
+        appearance = 0
+        speakRate = 1
+        sfx = true
+        launchTab = 0
+        haptics = true
+        concise = false
+        autoCollapse = false
+        showStats = true
     }
 
     var accentStyle: Accent { Accent(rawValue: accent) ?? .amber }
