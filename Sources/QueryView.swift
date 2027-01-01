@@ -194,7 +194,10 @@ struct QueryView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    if messages.isEmpty { emptyHint }
+                    if messages.isEmpty {
+                        overviewCard
+                        emptyHint
+                    }
                     ForEach(messages) { m in
                         messageRow(m)
                     }
@@ -215,18 +218,102 @@ struct QueryView: View {
         }
     }
 
+    /// 进来第一眼先看到今天的情况：合计多少斤、几家到齐、还差几家。
+    /// 以前这一页只有一句「按住说话」，空得很，也没告诉人现在什么情况。
+    private var overviewCard: some View {
+        let info = store.arrivalReport(day: day)
+        let cells = store.cells(on: day)
+        let total = store.dayTotal(day)
+        let expected = info.expectedStalls.count
+        let arrived = max(expected - info.unmarked.count, 0)
+        let allIn = expected > 0 && arrived >= expected
+        let isToday = day == SortingStore.dayKey(of: Date())
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(isToday ? "今天" : String(day.suffix(5)))
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(Theme.amberDeep)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Theme.amber.opacity(0.13))
+                        .clipShape(Capsule())
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        Text(fmtQty(total))
+                            .font(Theme.num(30, weight: .bold)).monospacedDigit()
+                            .foregroundColor(Theme.ink)
+                        Text("斤")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.secondary)
+                    }
+                    Text("\(cells.count) 条记录 · \(expected) 个档口 · \(store.allItems.count) 样菜")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+                Spacer(minLength: 6)
+                ZStack {
+                    Circle()
+                        .stroke(Theme.jade.opacity(0.16), lineWidth: 7)
+                    Circle()
+                        .trim(from: 0, to: CGFloat(expected == 0 ? 0.001
+                                                    : min(Double(arrived) / Double(expected), 1)))
+                        .stroke(allIn ? Theme.jade : Theme.amber,
+                                style: StrokeStyle(lineWidth: 7, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    VStack(spacing: 0) {
+                        Text("\(arrived)/\(expected)")
+                            .font(Theme.num(13, weight: .bold)).monospacedDigit()
+                            .foregroundColor(Theme.ink)
+                        Text("到齐")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .frame(width: 66, height: 66)
+            }
+
+            if settings.showStats {
+                HStack(spacing: 6) {
+                    chip(allIn ? "货都齐了" : "还差 \(max(expected - arrived, 0)) 家",
+                         allIn ? Theme.jade : Theme.amberDeep)
+                    if info.noData.count > 0 {
+                        chip("\(info.noData.count) 家整条没录", Theme.ruby)
+                    }
+                    if info.notedOnly.count > 0 {
+                        chip("\(info.notedOnly.count) 条只有备注", Theme.amberDeep)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+        .shadow(color: Color.black.opacity(0.05), radius: 12, x: 0, y: 5)
+    }
+
+    private func chip(_ text: String, _ color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 11, weight: .semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(color.opacity(0.13))
+            .foregroundColor(color)
+            .clipShape(Capsule())
+    }
+
     private var emptyHint: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             ZStack {
                 Circle()
                     .fill(Theme.amberGradient)
-                    .frame(width: 74, height: 74)
-                    .shadow(color: Theme.amberDeep.opacity(0.28), radius: 14, x: 0, y: 8)
+                    .frame(width: 56, height: 56)
+                    .shadow(color: Theme.amberDeep.opacity(0.26), radius: 12, x: 0, y: 6)
                 Image(systemName: "waveform")
-                    .font(.system(size: 30, weight: .semibold))
+                    .font(.system(size: 23, weight: .semibold))
                     .foregroundColor(.white)
             }
-            .padding(.top, 8)
+            .padding(.top, 4)
 
             VStack(spacing: 4) {
                 Text("按住下面说话，我来查")
@@ -254,7 +341,7 @@ struct QueryView: View {
             .buttonStyle(.plain)
             .padding(.top, 2)
         }
-        .padding(.vertical, 18)
+        .padding(.vertical, 14)
         .padding(.horizontal, 2)
     }
 
@@ -322,10 +409,35 @@ struct QueryView: View {
             .frame(width: 34, height: 34)
     }
 
-    /// 「我说的」那一侧的小图标：一个立体的啤酒瓶
+    /// 「我说的」那一侧的小图标：真实啤酒瓶照片（已抠掉白底，透明贴在页面背景上）
+    /// 斜着放；高度定死、宽度按原图比例自动算，等比例缩放，绝不压扁
+    private func avatarBottle() -> some View {
+        ZStack {
+            // 脚下一层软散的影子：跟着倾斜往右下挪一点，看着像立在桌面上
+            Ellipse()
+                .fill(Color.black.opacity(0.18))
+                .frame(width: 12, height: 2.6)
+                .blur(radius: 1.8)
+                .offset(x: 5.2, y: 15.2)
+
+            if let img = BottleArt.image {
+                Image(uiImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(height: 32)
+                    .rotationEffect(.degrees(-22))
+                    .shadow(color: Color.black.opacity(0.20), radius: 1.4, x: 0.8, y: 1.6)
+            } else {
+                avatarBottleDrawing()
+            }
+        }
+        .frame(width: 34, height: 34)
+    }
+
+    /// 自绘版瓶子（留作备用，当前界面用的是照片版）
     /// —— 金黄皇冠盖、长细颈、圆肩瓶身、中间一圈米白标签，左侧高光右侧暗边，脚下一层散影
     /// 全自绘：不用 SF Symbol（没有酒瓶符号），也不铺底块，直接立在页面背景上
-    private func avatarBottle() -> some View {
+    private func avatarBottleDrawing() -> some View {
         let bodyW: CGFloat = 14
         let bodyH: CGFloat = 27
         // 绿色玻璃瓶的横向受光：左亮 → 右暗 → 最右一道反光
@@ -1108,7 +1220,37 @@ struct QueryView: View {
         if !r.item.isEmpty { contextItem = r.item }
         messages.append(ChatMessage(isUser: true, text: fixed, result: nil))
         messages.append(ChatMessage(isUser: false, text: "", result: r))
-        speech.speak(speakText(r))
+        speech.speak(settings.concise ? shortSpeak(r) : speakText(r))
+    }
+
+    /// 「只播结论」时的短句：一句说完，细节留在屏幕上自己看
+    private func shortSpeak(_ r: QueryResult) -> String {
+        switch r.kind {
+        case .none:
+            return r.title.isEmpty ? "没找到" : r.title
+        case .dayTotal:
+            return "今天合计 " + fmtQty(r.total) + " 斤"
+        case .arrival:
+            guard let info = r.arrival else { return "没有核对数据" }
+            if let s = info.stall {
+                return s + (store.isArrived(s, day: info.day) ? "，已到齐" : "，还没到齐")
+            }
+            if info.unmarked.isEmpty {
+                return "货都齐了，" + String(info.expectedStalls.count) + " 个档口全到"
+            }
+            return "还差 " + String(info.unmarked.count) + " 个档口："
+                + info.unmarked.prefix(2).joined(separator: "，")
+        case .weight:
+            if r.rows.isEmpty { return "没找到「" + r.title + "」要货的档口" }
+            return r.title + "，是 " + r.rows.prefix(2).map { $0.name }.joined(separator: "、")
+                + (r.rows.count > 2 ? " 等 " + String(r.rows.count) + " 家" : "")
+        case .item:
+            return r.title + "，" + fmtQty(r.total) + " 斤，" + String(r.rows.count) + " 家要"
+        case .stall:
+            return r.title + "，" + String(r.rows.count) + " 样，" + fmtQty(r.total) + " 斤"
+        case .batch:
+            return r.title + "，" + String(r.lines.filter { $0.exact }.count) + " 份，都报完了"
+        }
     }
 
     /// 播报文案：档口名后统一加逗号，避免「举3」和「5斤」连读成「举35斤」
