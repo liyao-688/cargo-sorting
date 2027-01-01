@@ -137,78 +137,16 @@ struct EntryView: View {
         // 有缓存就复用，避免每次刷新都把当天数据重新分组、排序一遍
         let a = agg ?? aggregate()
         return NavigationView {
-            List {
-                // 主卡：日期、总量、到齐环、三格小数字
-                Section {
-                    heroCard(a)
-                        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 6, trailing: 16))
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                }
-
-                // 日期 / 搜索 / 切换：合在一张卡里，不再三条白条堆着
-                Section {
-                    topCard
-                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 2, trailing: 16))
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                }
-
-                // 还差谁没到齐：一条横幅，点进去只剩未到齐的档口
-                if max(a.report.expectedStalls.count - a.marked, 0) > 0 {
-                    Section {
-                        missingBanner(a)
-                            .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                    }
-                }
-
-                if mode == 1 {
-                    Section {
-                        arrivalRow(a)
-                    }
-                }
-
-                Section(header: Text(mode == 0 ? "菜品" : "档口")) {
-                    if mode == 0 {
-                        if itemRows.isEmpty { emptyRow }
-                        ForEach(itemRows) { row in
-                            itemRow(row)
-                        }
-                    } else {
-                        if stallRows.isEmpty { emptyRow }
-                        ForEach(stallRows) { row in
-                            HStack(spacing: 10) {
-                                // 行内点一下就打标，不用进详情
-                                Button {
-                                    store.toggleArrived(row.id, day: day)
-                                    reload()
-                                } label: {
-                                    Image(systemName: row.arrived
-                                          ? "checkmark.circle.fill" : "circle")
-                                        .font(.system(size: 22))
-                                        .foregroundColor(row.arrived
-                                                         ? Theme.jade : Color(.tertiaryLabel))
-                                }
-                                .buttonStyle(.borderless)
-
-                                NavigationLink(destination: StallDetailView(stall: row.id, day: day)) {
-                                    StallRowView(row: row)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Section {
-                } footer: {
-                    Text("共 \(a.count) 条 · 合计 \(fmtQty(a.total)) 斤")
-                        .font(.caption)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                }
+            // 两份列表都常驻：切「菜品 / 档口」只切透明度，不让系统对几十行做删除 + 插入
+            // 的 diff。以前一换数据源就整张表重建，顶上那张带日期选择器的卡也跟着重建，所以卡
+            ZStack {
+                listBody(a, tag: 0)
+                    .opacity(mode == 0 ? 1 : 0)
+                    .allowsHitTesting(mode == 0)
+                listBody(a, tag: 1)
+                    .opacity(mode == 1 ? 1 : 0)
+                    .allowsHitTesting(mode == 1)
             }
-            .listStyle(.insetGrouped)
             .navigationTitle("目录")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
@@ -221,6 +159,8 @@ struct EntryView: View {
             }
             .onChange(of: day) { _ in reload() }
             .onChange(of: store.dataSignature) { _ in reload() }
+            // 分货记录一变（查询页勾了「已到」），目录里这家档口的到齐状态跟着变
+            .onChange(of: store.pickSignature) { _ in reload() }
             .onChange(of: search) { _ in if let a = agg { refreshRows(a) } }
             .onChange(of: onlyUnmarked) { _ in if let a = agg { refreshRows(a) } }
             .toolbar {
@@ -300,10 +240,87 @@ struct EntryView: View {
         }
     }
 
+
+    /// 一份列表：tag 0 = 按菜品，tag 1 = 按档口。两份都常驻，切换只切透明度
+    private func listBody(_ a: DayAgg, tag: Int) -> some View {
+            List {
+                // 主卡：日期、总量、到齐环、三格小数字
+                Section {
+                    heroCard(a, tag: tag)
+                        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 6, trailing: 16))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+
+                // 日期 / 搜索 / 切换：合在一张卡里，不再三条白条堆着
+                Section {
+                    topCard(tag: tag)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 2, trailing: 16))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+
+                // 还差谁没到齐：一条横幅，点进去只剩未到齐的档口
+                if max(a.report.expectedStalls.count - a.marked, 0) > 0 {
+                    Section {
+                        missingBanner(a)
+                            .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
+                }
+
+                if tag == 1 {
+                    Section {
+                        arrivalRow(a)
+                    }
+                }
+
+                Section(header: Text(tag == 0 ? "菜品" : "档口")) {
+                    if tag == 0 {
+                        if itemRows.isEmpty { emptyRow(tag: tag) }
+                        ForEach(itemRows) { row in
+                            itemRow(row)
+                        }
+                    } else {
+                        if stallRows.isEmpty { emptyRow(tag: tag) }
+                        ForEach(stallRows) { row in
+                            HStack(spacing: 10) {
+                                // 行内点一下就打标，不用进详情
+                                Button {
+                                    store.toggleArrived(row.id, day: day)
+                                    reload()
+                                } label: {
+                                    Image(systemName: row.arrived
+                                          ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 22))
+                                        .foregroundColor(row.arrived
+                                                         ? Theme.jade : Color(.tertiaryLabel))
+                                }
+                                .buttonStyle(.borderless)
+
+                                NavigationLink(destination: StallDetailView(stall: row.id, day: day)) {
+                                    StallRowView(row: row)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section {
+                } footer: {
+                    Text("共 \(a.count) 条 · 合计 \(fmtQty(a.total)) 斤")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+            }
+            .listStyle(.insetGrouped)
+    }
+
     // MARK: - 首页组件
 
     /// 顶部操作卡：日期 + 搜索 + 视图切换，一张卡装完
-    private var topCard: some View {
+    private func topCard(tag: Int) -> some View {
         VStack(spacing: 11) {
             HStack(spacing: 8) {
                 Image(systemName: "calendar")
@@ -326,7 +343,7 @@ struct EntryView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.secondary)
-                TextField(mode == 0 ? "搜索菜品" : "搜索档口", text: $search)
+                TextField(tag == 0 ? "搜索菜品" : "搜索档口", text: $search)
                     .textFieldStyle(.plain)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
@@ -398,14 +415,14 @@ struct EntryView: View {
     }
 
     /// 顶部主卡
-    private func heroCard(_ a: DayAgg) -> some View {
+    private func heroCard(_ a: DayAgg, tag: Int) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(shortDay(day))
                         .font(.footnote.weight(.semibold))
                         .foregroundColor(.white.opacity(0.8))
-                    Text(mode == 0 ? "菜品目录" : "档口到货")
+                    Text(tag == 0 ? "菜品目录" : "档口到货")
                         .font(.system(size: 25, weight: .bold, design: .rounded))
                         .foregroundColor(.white)
                     Text(a.count > 0
@@ -630,12 +647,12 @@ struct EntryView: View {
         c.unit.isEmpty ? fmtQty(c.qty) + " 斤" : fmtQty(c.qty) + c.unit
     }
 
-    private var emptyRow: some View {
+    private func emptyRow(tag: Int) -> some View {
         VStack(spacing: 10) {
             Image(systemName: "tray")
                 .font(.system(size: 30, weight: .light))
                 .foregroundColor(Theme.amber.opacity(0.75))
-            Text(mode == 0 ? "这天还没有菜品数据" : "这天还没有档口数据")
+            Text(tag == 0 ? "这天还没有菜品数据" : "这天还没有档口数据")
                 .font(.subheadline.weight(.semibold))
             Text("左上「导入表格」批量写入，或右上「+」逐个新增")
                 .font(.caption)
