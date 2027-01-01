@@ -15,6 +15,8 @@ struct ChatMessage: Identifiable {
 struct QueryView: View {
     @EnvironmentObject var store: SortingStore
     @StateObject private var speech = SpeechManager()
+    /// 观察设置：换了底色/强调色当场生效
+    @ObservedObject private var settings = AppSettings.shared
 
     @State private var date = Date()
     @State private var didInitDate = false
@@ -22,12 +24,33 @@ struct QueryView: View {
     @State private var keyboardMode = false
     @State private var draft = ""
     @State private var holdActive = false
+    /// 手指上滑到取消区：松手就丢弃这次录音（微信式）
+    @State private var cancelZone = false
+    /// 本次收尾是取消掉的，别查询
+    @State private var discardNext = false
+    @State private var cancelToast = false
     @State private var showPicks = false
     @State private var showHelp = false
     @State private var consumedTranscript = ""
+    /// 上一句问的是哪样菜：接着问「3斤呢」「还有5斤的呢」时自动补上菜名
+    @State private var contextItem = ""
 
     private var day: String { SortingStore.dayKey(of: date) }
-    private var vocab: [String] { store.allItems + store.allStalls }
+
+    /// 识别词表：当天真在用的菜名 / 档口排前面，让离线识别优先认这些词
+    private var vocab: [String] {
+        let todayItems = Set(store.cells(on: day).map { $0.item })
+        let todayStalls = Set(store.cells(on: day).map { $0.stall })
+        let hot = store.allItems.filter { todayItems.contains($0) }
+            + store.allStalls.filter { todayStalls.contains($0) }
+        var out: [String] = []
+        var seen = Set<String>()
+        for w in hot + store.allItems + store.allStalls where !w.isEmpty && !seen.contains(w) {
+            seen.insert(w)
+            out.append(w)
+        }
+        return out
+    }
 
     private let examples = [
         "土豆三斤五斤三十斤",
@@ -61,17 +84,30 @@ struct QueryView: View {
                     didInitDate = true
                     date = store.date(forDay: store.defaultDay)
                 }
+                warmUpVocab()
             }
             .onChange(of: day) { _ in
                 // 换日期就重开一段对话，免得把前一天的答复混进来
                 messages.removeAll()
+                warmUpVocab()
             }
             .onChange(of: speech.isListening) { listening in
                 if !listening {
+                    // 上滑取消：这次说的话直接扔掉
+                    if discardNext || speech.sessionCancelled {
+                        discardNext = false
+                        speech.sessionCancelled = false
+                        consumedTranscript = speech.transcript
+                        return
+                    }
                     let t = speech.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !t.isEmpty && t != consumedTranscript {
                         consumedTranscript = t
+                        SoundPlayer.shared.done()
                         send(t)
+                    } else if t.isEmpty && holdActive == false && consumedTranscript.isEmpty {
+                        // 一个字都没听清：给个明确反馈，别让人以为卡死了
+                        messages.append(ChatMessage(isUser: false, text: "没听清，再说一次", result: nil))
                     }
                 }
             }
@@ -83,6 +119,13 @@ struct QueryView: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
+                        Button {
+                            settings.sfx.toggle()
+                        } label: {
+                            Label(settings.sfx ? "关闭提示音" : "开启提示音",
+                                  systemImage: settings.sfx ? "speaker.slash" : "speaker.wave.2")
+                        }
+                        Divider()
                         Button { date = Date() } label: { Label("今天", systemImage: "calendar") }
                         if !store.activeDays.isEmpty {
                             Divider()
@@ -117,7 +160,7 @@ struct QueryView: View {
                 .datePickerStyle(.compact)
             let n = store.cells(on: day).count
             Text(n > 0 ? "\(n) 条" : "无数据")
-                .font(Theme.num(12, weight: .semibold))
+                .font(Theme.num(12, weight: .semibold)).monospacedDigit()
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background((n > 0 ? Theme.amber : Color.secondary).opacity(0.13))
@@ -211,7 +254,7 @@ struct QueryView: View {
             }
             .padding(.top, 2)
 
-            Text("识别和播报都在手机本地完成，不联网")
+            Text("联网识别，更快更准；没网时自动用本机识别，不会卡住")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -223,21 +266,37 @@ struct QueryView: View {
     private func messageRow(_ m: ChatMessage) -> some View {
         HStack(alignment: .top, spacing: 8) {
             if m.isUser {
-                Spacer(minLength: 44)
-                Text(m.text)
-                    .font(.body)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 10)
-                    .background(Theme.amberGradient)
-                    .foregroundColor(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .shadow(color: Theme.amberDeep.opacity(0.18), radius: 8, x: 0, y: 3)
-                avatar("person.fill", tint: Theme.amber, solid: true)
+                // 自己说的话：同一套卡片质感（圆角、描边、阴影都留着），
+                // 但用浅暖底 + 右下角收口，跟左边的回复区分开；不再有右侧小方块
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("你说")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(Theme.amberDeep.opacity(0.9))
+                    Text(m.text)
+                        .font(.body)
+                        .foregroundColor(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(13)
+                .background(Theme.amber.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .stroke(Theme.amber.opacity(0.28), lineWidth: 1)
+                )
+                .shadow(color: Color.black.opacity(0.06), radius: 10, x: 0, y: 4)
+                Spacer(minLength: 24)
             } else {
                 avatar("waveform", tint: Theme.ink, solid: false)
                 VStack(alignment: .leading, spacing: 6) {
-                    if let r = m.result { resultBody(r) }
-                    botFooter
+                    if let r = m.result {
+                        resultBody(r)
+                        botFooter
+                    } else if !m.text.isEmpty {
+                        Text(m.text)
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
                 }
                 .padding(13)
                 .background(Color(.systemBackground))
@@ -246,6 +305,14 @@ struct QueryView: View {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .stroke(Color.primary.opacity(0.06), lineWidth: 1)
                 )
+                // 左侧一条强调色竖条：一眼分得清「它说的」和「我说的」
+                .overlay(alignment: .leading) {
+                    Capsule()
+                        .fill(Theme.amberGradient)
+                        .frame(width: 3)
+                        .padding(.vertical, 12)
+                        .padding(.leading, 1)
+                }
                 .shadow(color: Color.black.opacity(0.06), radius: 10, x: 0, y: 4)
                 Spacer(minLength: 24)
             }
@@ -317,9 +384,16 @@ struct QueryView: View {
                 arrivalBody(info)
             }
         } else if r.kind == .none {
-            Text("没有找到相关菜品或档口")
-                .font(.subheadline)
-                .foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(r.title.isEmpty ? "没有找到相关菜品或档口" : r.title)
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                if !r.tip.isEmpty {
+                    Text(r.tip)
+                        .font(.footnote)
+                        .foregroundColor(Theme.amberDeep)
+                }
+            }
         } else {
             hintLine(r)
             rowsBlock(r)
@@ -328,17 +402,24 @@ struct QueryView: View {
 
     @ViewBuilder
     private func hintLine(_ r: QueryResult) -> some View {
-        if r.kind == .weight {
-            let msg: String = r.approximate
-                ? "没有正好「\(r.title)」的，下面是实际分配（最接近的排前）"
-                : "\(r.rows.count) 家档口拿到这个数"
-            Text(msg)
-                .font(.subheadline)
-                .foregroundColor(r.approximate ? Theme.amberDeep : .secondary)
-        } else {
-            Text("合计：\(fmtQty(r.total)) 斤")
-                .font(.subheadline.bold())
-                .foregroundColor(Theme.amberDeep)
+        VStack(alignment: .leading, spacing: 4) {
+            if r.kind == .weight {
+                let msg: String = r.approximate
+                    ? "没有正好「\(r.title)」的，下面是实际分配（最接近的排前）"
+                    : "\(r.rows.count) 家档口拿到这个数"
+                Text(msg)
+                    .font(.subheadline)
+                    .foregroundColor(r.approximate ? Theme.amberDeep : .secondary)
+            } else {
+                Text("合计：\(fmtQty(r.total)) 斤")
+                    .font(.subheadline.bold())
+                    .foregroundColor(Theme.amberDeep)
+            }
+            if !r.tip.isEmpty {
+                Text(r.tip)
+                    .font(.footnote)
+                    .foregroundColor(Theme.amberDeep)
+            }
         }
     }
 
@@ -606,19 +687,39 @@ struct QueryView: View {
         )
     }
 
+    /// 按住说话：松开发送；手指往上滑出按钮（微信式）就变成「松开取消」
     private var talkButton: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(speech.isListening ? Theme.ruby.opacity(0.12) : Color(.secondarySystemBackground))
+                .fill(speech.isListening
+                      ? (cancelZone ? Theme.ruby : Theme.jade).opacity(0.14)
+                      : Color(.secondarySystemBackground))
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(speech.isListening ? Theme.ruby.opacity(0.4) : Color.primary.opacity(0.06),
+                .stroke(speech.isListening
+                        ? (cancelZone ? Theme.ruby : Theme.jade).opacity(0.45)
+                        : Color.primary.opacity(0.06),
                         lineWidth: 1)
             if speech.isListening {
-                HStack(spacing: 10) {
-                    levelBars
-                    Text("松开发送")
-                        .font(.subheadline.bold())
-                        .foregroundColor(Theme.ruby)
+                if cancelZone {
+                    HStack(spacing: 7) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text("松开手指，取消发送")
+                            .font(.subheadline.bold())
+                    }
+                    .foregroundColor(Theme.ruby)
+                } else {
+                    HStack(spacing: 10) {
+                        LevelBars(meter: speech.meter)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("松开发送")
+                                .font(.subheadline.bold())
+                                .foregroundColor(Theme.ink)
+                            Text("上滑取消")
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary)
+                        }
+                    }
                 }
             } else {
                 HStack(spacing: 6) {
@@ -631,42 +732,77 @@ struct QueryView: View {
                 }
             }
         }
-        .frame(height: 42)
+        .frame(height: 46)
         .contentShape(Rectangle())
+        .overlay(alignment: .top) {
+            if cancelToast {
+                Text("已取消")
+                    .font(.caption.bold())
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Theme.ink.opacity(0.86))
+                    .clipShape(Capsule())
+                    .offset(y: -34)
+                    .transition(.opacity)
+            }
+        }
         .gesture(
             DragGesture(minimumDistance: 0)
-                .onChanged { _ in
+                .onChanged { v in
                     if !holdActive {
                         holdActive = true
+                        cancelZone = false
+                        SoundPlayer.shared.start()
                         speech.startListening(contextual: vocab)
                     }
+                    // 只有往上滑才取消（手指往下拖不动音量条那套，别误触）
+                    let up = -v.translation.height
+                    let inZone = up > 52
+                    if inZone != cancelZone {
+                        cancelZone = inZone
+                        UIImpactFeedbackGenerator(style: inZone ? .medium : .light).impactOccurred()
+                    }
                 }
-                .onEnded { _ in
+                .onEnded { v in
                     holdActive = false
-                    speech.stopListening()
+                    let up = -v.translation.height
+                    if cancelZone || up > 52 {
+                        cancelZone = false
+                        discardNext = true
+                        speech.cancelListening()
+                        showCancelled()
+                    } else {
+                        cancelZone = false
+                        speech.stopListening()
+                    }
                 }
         )
     }
 
-    /// 微信式音量条：说话越大声，条越高，确认麦克风真的在收
-    private var levelBars: some View {
-        HStack(spacing: 3) {
-            ForEach(0..<7) { i in
-                let mid = 3.0 - abs(Double(i) - 3.0)
-                Capsule()
-                    .fill(Theme.ruby.opacity(0.8))
-                    .frame(width: 3,
-                           height: CGFloat(5 + mid * 3) * CGFloat(0.35 + Double(speech.level) * 1.2))
-            }
+    private func showCancelled() {
+        SoundPlayer.shared.cancel()
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        withAnimation(.easeOut(duration: 0.15)) { cancelToast = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+            withAnimation(.easeIn(duration: 0.2)) { cancelToast = false }
         }
-        .frame(height: 26)
-        .animation(.easeOut(duration: 0.12), value: speech.level)
     }
+
+    /// 微信式音量条在 LevelBars 里，只让那一小块跟着刷新
 
     private func commitDraft() {
         let t = draft
         draft = ""
         send(t)
+    }
+
+    /// 后台把识别词表 / 纠错索引先算好，第一次说话就不用等（词表本身在主线程取，很快）
+    private func warmUpVocab() {
+        let v = vocab
+        Task.detached(priority: .utility) {
+            TextCorrector.prepare(v)
+        }
     }
 
     // MARK: - 到货核对
@@ -757,7 +893,7 @@ struct QueryView: View {
                          + "· 输入栏上方「今日分货」点开能看到当天每一笔记录，勾一下就标已分")
                         .font(.subheadline)
                     Text("权限").font(.headline)
-                    Text("首次使用请允许麦克风和语音识别；若提示不支持离线识别，请到 设置→通用→键盘 开启「听写」。识别与播报全程在本机完成，不联网。")
+                    Text("首次使用请允许麦克风和语音识别。识别走联网（更准更快），没网时自动改用本机识别，不用手选。录入、查询、统计都在本机，不需要网。")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
@@ -792,9 +928,28 @@ struct QueryView: View {
     private func send(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return }
+
+        // 现场吵，一次没听清：说「再念一遍」就直接重播，不用重新问一遍
+        let plain = TextCorrector.stripPunctuation(text)
+            .replacingOccurrences(of: " ", with: "")
+        let replayWords = ["再念一遍", "再说一遍", "再读一遍", "再播一遍", "重复一遍", "再说一次"]
+        if replayWords.contains(where: { plain.contains($0) }) {
+            messages.append(ChatMessage(isUser: true, text: text, result: nil))
+            if speech.lastSpokenText.isEmpty {
+                messages.append(ChatMessage(isUser: false, text: "还没有可以重播的内容，先问一句吧。",
+                                            result: nil))
+            } else {
+                messages.append(ChatMessage(isUser: false, text: "", result: nil))
+                speech.replay()
+            }
+            return
+        }
+
         // 先用词表纠正同音/近形错字，再查询（气泡里也用纠正后的文字）
         let fixed = TextCorrector.corrected(text, vocab: vocab)
-        let r = store.search(fixed, day: day)
+        let r = store.search(fixed, day: day, context: contextItem.isEmpty ? nil : contextItem)
+        // 记住这次问的菜，下一句省略菜名时接着用
+        if !r.item.isEmpty { contextItem = r.item }
         messages.append(ChatMessage(isUser: true, text: fixed, result: nil))
         messages.append(ChatMessage(isUser: false, text: "", result: r))
         speech.speak(speakText(r))
@@ -804,22 +959,19 @@ struct QueryView: View {
     private func speakText(_ r: QueryResult) -> String {
         switch r.kind {
         case .none:
-            return "没有找到相关菜品或档口"
+            if r.title.isEmpty { return "没有找到相关菜品或档口" }
+            return r.title + (r.tip.isEmpty ? "" : "。" + r.tip)
         case .dayTotal:
             return "当日合计，\(fmtQty(r.total))斤"
         case .item:
             if r.rows.isEmpty {
-                var s = "\(r.title)，今天没有分配"
-                if !r.nearby.isEmpty { s += "。相近的还有\(r.nearby.prefix(3).joined(separator: "，"))" }
-                return s
+                return "\(r.title)，今天没有分配"
             }
             let head = "\(r.title)，合计\(fmtQty(r.total))斤。"
             let parts = r.rows.prefix(6).map { "\($0.name)，\($0.text)" }
             let tail = r.rows.count > 6 ? "，等\(r.rows.count)个档口" : ""
             var s = head + parts.joined(separator: "；") + tail
-            if !r.nearby.isEmpty {
-                s += "。相近的还有\(r.nearby.prefix(3).joined(separator: "，"))"
-            }
+            if !r.tip.isEmpty { s += "。" + r.tip }
             return s
         case .stall:
             if r.rows.isEmpty { return "\(r.title)，今天没有要货" }
@@ -829,9 +981,7 @@ struct QueryView: View {
             return head + parts.joined(separator: "；") + tail
         case .weight:
             if r.rows.isEmpty {
-                var s = "没有找到\(r.title)要货的档口"
-                if !r.nearby.isEmpty { s += "。相近的菜品有\(r.nearby.prefix(3).joined(separator: "，"))" }
-                return s
+                return "没有找到\(r.title)要货的档口"
             }
             let names = r.rows.map { $0.name }.joined(separator: "，")
             if r.approximate {
@@ -880,5 +1030,25 @@ struct QueryView: View {
             }
             return parts.joined(separator: "。")
         }
+    }
+}
+
+/// 微信式音量条：说话越大声，条越高，确认麦克风真的在收。
+/// 独立成 View、只观察 LevelMeter —— 音量每帧都在变，不能让它带着整页消息一起重绘
+struct LevelBars: View {
+    @ObservedObject var meter: LevelMeter
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(0..<7) { i in
+                let mid = 3.0 - abs(Double(i) - 3.0)
+                Capsule()
+                    .fill(Theme.ruby.opacity(0.8))
+                    .frame(width: 3,
+                           height: CGFloat(5 + mid * 3) * CGFloat(0.35 + Double(meter.value) * 1.2))
+            }
+        }
+        .frame(height: 26)
+        .animation(.easeOut(duration: 0.12), value: meter.value)
     }
 }
