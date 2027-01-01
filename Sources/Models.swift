@@ -175,6 +175,10 @@ struct QueryResult: Equatable {
     var markedStall: String = ""
     /// 一次分一批货的多个规格（说「土豆三斤五斤三十斤」时）
     var lines: [BatchLine] = []
+    /// 补充提示（到齐情况、没认出来该怎么说）
+    var tip: String = ""
+    /// 这次问的是哪样菜（作为下一句的上下文，比如先问「柿子」再问「3斤呢」）
+    var item: String = ""
 }
 
 /// 数量格式化：65.0 → "65"，18.5 → "18.5"
@@ -184,7 +188,7 @@ func fmtQty(_ v: Double) -> String {
 
 /// 本地数据存储：按日期保存分拣矩阵，全部存在手机本地 JSON，完全不联网
 final class SortingStore: ObservableObject {
-    @Published private(set) var days: [String: [Cell]] = [:] { didSet { save() } }
+    @Published private(set) var days: [String: [Cell]] = [:] { didSet { version &+= 1; save() } }
     @Published var extraItems: [String] = [] { didSet { save() } }
     @Published var extraStalls: [String] = [] { didSet { save() } }
     /// 已标「货已到齐」的档口：日期 → 档口列表
@@ -196,6 +200,57 @@ final class SortingStore: ObservableObject {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return dir.appendingPathComponent("sorting-data.json")
     }()
+
+    // MARK: - 内存索引（用内存换速度）
+
+    /// 每次 days 变动 +1，索引据此判断要不要重建
+    private var version: Int = 0
+
+    /// 某一天预建好的索引：按档口、按菜品分好的组 + 各自斤数合计
+    /// 换算一次之后，任一行、任一次查询都是字典取值，不再扫全表
+    private struct DayIndex {
+        var version: Int
+        var byStall: [String: [Cell]]
+        var byItem: [String: [Cell]]
+        var stallTotal: [String: Double]
+        var itemTotal: [String: Double]
+        var cellKeys: [String: Cell]        // "菜品|档口" → 格子
+        var staffTotal: Double
+        var packCells: Int
+    }
+
+    private var indexCache: [String: DayIndex] = [:]
+
+    private func index(_ day: String) -> DayIndex {
+        if let c = indexCache[day], c.version == version { return c }
+        let cells = days[day] ?? []
+        var byStall: [String: [Cell]] = [:]
+        var byItem: [String: [Cell]] = [:]
+        var stallTotal: [String: Double] = [:]
+        var itemTotal: [String: Double] = [:]
+        var cellKeys: [String: Cell] = [:]
+        var total = 0.0
+        var pack = 0
+        byStall.reserveCapacity(32)
+        byItem.reserveCapacity(160)
+        for c in cells {
+            byStall[c.stall, default: []].append(c)
+            byItem[c.item, default: []].append(c)
+            cellKeys[c.item + "\u{1}" + c.stall] = c
+            if c.unit.isEmpty {
+                total += c.foodQty
+                stallTotal[c.stall, default: 0] += c.foodQty
+                itemTotal[c.item, default: 0] += c.foodQty
+            } else {
+                pack += 1
+            }
+        }
+        let idx = DayIndex(version: version, byStall: byStall, byItem: byItem,
+                           stallTotal: stallTotal, itemTotal: itemTotal,
+                           cellKeys: cellKeys, staffTotal: total, packCells: pack)
+        indexCache[day] = idx
+        return idx
+    }
 
     private struct Persist: Codable {
         var days: [String: [Cell]]
@@ -251,6 +306,20 @@ final class SortingStore: ObservableObject {
     /// 最近一个（含未来日期）有数据的日子
     var latestDay: String? { activeDays.last }
 
+    /// 数据指纹：日期 + 条数 + 数量总和。分析页据此判断要不要重算，
+    /// 免得每次点柱子、切分段都把所有天重新累加一遍（这是分析页卡的原因）
+    var dataSignature: String {
+        var parts: [String] = []
+        parts.reserveCapacity(days.count)
+        for key in days.keys.sorted() {
+            let list = days[key] ?? []
+            var sum = 0.0
+            for c in list { sum += c.qty }
+            parts.append(key + ":" + String(list.count) + ":" + String(Int(sum * 10)))
+        }
+        return parts.joined(separator: "|")
+    }
+
     /// 打开 App 默认显示的日期：今天有数据就今天，否则跳到最近有数据的那天
     /// （这样提前导入明天/后天的表，打开就能直接看到数据）
     var defaultDay: String {
@@ -267,7 +336,7 @@ final class SortingStore: ObservableObject {
     func cells(on day: String) -> [Cell] { days[day] ?? [] }
 
     func cell(item: String, stall: String, day: String) -> Cell? {
-        days[day]?.first { $0.item == item && $0.stall == stall }
+        index(day).cellKeys[item + "\u{1}" + stall]
     }
 
     func unit(item: String, stall: String, day: String) -> String {
@@ -284,32 +353,34 @@ final class SortingStore: ObservableObject {
 
     /// 斤数合计只算按斤计的格子；一格写「3+3」按 6 斤算，不漏第二笔
     func itemTotal(_ item: String, day: String) -> Double {
-        cells(on: day).filter { $0.item == item && $0.unit.isEmpty }.reduce(0) { $0 + $1.foodQty }
+        index(day).itemTotal[item] ?? 0
     }
 
     func stallTotal(_ stall: String, day: String) -> Double {
-        cells(on: day).filter { $0.stall == stall && $0.unit.isEmpty }.reduce(0) { $0 + $1.foodQty }
+        index(day).stallTotal[stall] ?? 0
     }
 
     func dayTotal(_ day: String) -> Double {
-        cells(on: day).filter { $0.unit.isEmpty }.reduce(0) { $0 + $1.foodQty }
+        index(day).staffTotal
     }
 
     /// 当天包装格（筐/捆/包…）的条目数
     func packCount(_ day: String) -> Int {
-        cells(on: day).filter { !$0.unit.isEmpty }.count
+        index(day).packCells
     }
 
     func distribution(_ item: String, day: String) -> [QueryRow] {
-        cells(on: day)
-            .filter { $0.item == item && ($0.qty > 0 || !$0.note.isEmpty) }
+        let list = index(day).byItem[item] ?? []
+        return list
+            .filter { $0.qty > 0 || !$0.note.isEmpty }
             .map { QueryRow(name: $0.stall, qty: $0.foodQty, note: $0.note, unit: $0.unit) }
             .sorted { $0.qty > $1.qty }
     }
 
     func stallList(_ stall: String, day: String) -> [QueryRow] {
-        cells(on: day)
-            .filter { $0.stall == stall && ($0.qty > 0 || !$0.note.isEmpty) }
+        let list = index(day).byStall[stall] ?? []
+        return list
+            .filter { $0.qty > 0 || !$0.note.isEmpty }
             .map { QueryRow(name: $0.item, qty: $0.foodQty, note: $0.note, unit: $0.unit) }
             .sorted { $0.qty > $1.qty }
     }
@@ -357,6 +428,14 @@ final class SortingStore: ObservableObject {
         days[day] = []
         arrived[day] = []
         picks[day] = []
+    }
+
+    /// 清空全部日期（设置页里二次确认后才调）
+    func clearAll() {
+        days = [:]
+        arrived = [:]
+        picks = [:]
+        flush()
     }
 
     // MARK: - 分货记录
@@ -519,11 +598,17 @@ final class SortingStore: ObservableObject {
 
     static func normalizeQuery(_ raw: String) -> String {
         var s = raw.lowercased()
-        let fillers = ["请问一下", "帮我查一下", "帮我查", "说一下", "播报一下", "念一下", "告诉我",
-                       "查一下", "查询", "看下", "看看", "一下", "请问", "查", "多少斤两", "多少斤",
-                       "多少个", "多少", "几斤", "几样", "一共", "分别", "都分给谁", "分给谁", "要什么",
-                       "有哪些", "哪些", "今天的", "今天", "今日", "当日", "现在", "那个", "这个", "这",
-                       "给我", "哪里", "哪儿", "在哪个", "谁", "啥", "什么", "的", "了", "吗", "呢", "啊", "呀", "吧"]
+        let fillers = ["请问一下", "帮我查一下", "帮我查查", "帮我查", "帮忙查", "帮我看看", "给我看看",
+                       "我想知道", "想知道", "麻烦查", "看一下", "看下", "看看",
+                       "播报一下", "念一下", "念下", "报一下", "报下", "说一下", "说下", "告诉我",
+                       "查一下", "查查看", "查询", "查查", "请问", "查",
+                       "多少斤两", "多少斤", "多少个", "多少", "几斤", "几样",
+                       "一共", "分别", "都分给谁", "分给谁", "要什么", "有哪些", "哪些",
+                       "今天的", "今天", "今日", "当日", "现在", "刚才",
+                       "那个", "这个", "那里", "这里",
+                       "在哪个", "哪个", "哪里", "哪儿",
+                       "谁家要的", "是谁家", "谁", "啥", "什么",
+                       "还有没有", "还有", "都", "给我", "的", "了", "吗", "呢", "啊", "呀", "吧", "哦"]
         for f in fillers { s = s.replacingOccurrences(of: f, with: "") }
         let remove = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
         return s.components(separatedBy: remove).joined()
@@ -554,12 +639,72 @@ final class SortingStore: ObservableObject {
     }
 
     private static func parseCN(_ run: String, map: [Character: Int]) -> Int {
-        var total = 0, cur = 0
+        var total = 0, section = 0, cur = 0
         for ch in run {
-            if ch == "十" { total += (cur == 0 ? 1 : cur) * 10; cur = 0 }
+            if ch == "万" { total += (section + cur) * 10000; section = 0; cur = 0 }
+            else if ch == "千" { section += (cur == 0 ? 1 : cur) * 1000; cur = 0 }
+            else if ch == "百" { section += (cur == 0 ? 1 : cur) * 100; cur = 0 }
+            else if ch == "十" { section += (cur == 0 ? 1 : cur) * 10; cur = 0 }
             else if let d = map[ch] { cur = d }
         }
-        return total + cur
+        return total + section + cur
+    }
+
+    /// 只把「中文数字 + 量词」转成阿拉伯数字（三十斤 → 30斤、两筐 → 2筐）。
+    /// 菜名里的数字不动，避免「二刀蒜黄」被改成「2刀蒜黄」而查不到。
+    static func arabicUnits(_ s: String) -> String {
+        let units: Set<Character> = ["斤", "筐", "捆", "包", "箱", "袋", "盒", "提", "扎", "件", "托", "块", "个"]
+        let cnMap: [Character: Int] = ["零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+                                       "五": 5, "六": 6, "七": 7, "八": 8, "九": 9]
+        var out = ""
+        var run = ""
+        for ch in s {
+            if cnMap[ch] != nil || ch == "十" || ch == "百" || ch == "千" || ch == "万" {
+                run.append(ch)
+            } else if units.contains(ch), !run.isEmpty {
+                out += run == "半" ? "0.5" : String(parseCN(run, map: cnMap))
+                run = ""
+                out.append(ch)
+            } else {
+                out += run
+                run = ""
+                out.append(ch)
+            }
+        }
+        out += run
+        return out
+    }
+
+    /// 阿拉伯数字转中文（档口名 冰2 → 冰二，用户说「冰二」时也能对上）
+    static func toCNDigits(_ s: String) -> String {
+        var out = ""
+        var i = s.startIndex
+        while i < s.endIndex {
+            let ch = s[i]
+            if ch.isNumber {
+                var j = i
+                var numStr = ""
+                while j < s.endIndex, s[j].isNumber {
+                    numStr.append(s[j])
+                    j = s.index(after: j)
+                }
+                if let v = Int(numStr) { out += cnNumber(v) } else { out += numStr }
+                i = j
+                continue
+            }
+            out.append(ch)
+            i = s.index(after: i)
+        }
+        return out
+    }
+
+    private static func cnNumber(_ v: Int) -> String {
+        let d = Array("零一二三四五六七八九")
+        if v < 0 || v > 9999 { return String(v) }
+        if v < 10 { return String(d[v]) }
+        if v < 20 { return "十" + (v % 10 == 0 ? "" : String(d[v % 10])) }
+        if v < 100 { return String(d[v / 10]) + "十" + (v % 10 == 0 ? "" : String(d[v % 10])) }
+        return String(v)
     }
 
     /// 从查询里拆出「数量 + 单位」，如 5斤土豆 / 土豆5斤 / 2筐芹菜
@@ -575,11 +720,14 @@ final class SortingStore: ObservableObject {
         return (w, unit, rest)
     }
 
-    func search(_ raw: String, day: String) -> QueryResult {
+    /// context：上一句问的菜名，用来接上「3斤呢」「还有5斤的呢」这种省略句
+    func search(_ raw: String, day: String, context: String? = nil) -> QueryResult {
+        let ctx = (context ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let q0 = Self.normalizeQuery(raw)
-        let q = Self.cnDigits(q0)
-        // 边说边标：「举3到齐了」「举3没到齐」——带档口名的陈述句，直接打标并回结果
-        if let mark = Self.markQuery(q), let stall = matchedStall(in: q) {
+        let q = Self.arabicUnits(q0)
+
+        // 陈述句打标：「举3到齐了」；问句「举3到齐了吗」不会走到这里
+        if let mark = Self.markQuery(raw: raw, q: q), let stall = matchedStall(in: q) {
             setArrived(stall, day: day, on: mark)
             var r = arrivalResult(day: day, stall: nil)
             r.didMark = true
@@ -587,41 +735,142 @@ final class SortingStore: ObservableObject {
             r.title = stall + (mark ? " 已标到齐" : " 已取消到齐")
             return r
         }
-        // 一次送一批同种菜、多个规格：「土豆三斤五斤三十斤」→ 每个规格分别告诉你是哪家
-        if let batch = Self.batchQuery(q), let item = matchItem(batch.rest) {
-            return batchResult(item: item, specs: batch.specs, day: day)
+
+        // 到货核对：「货都到齐了吗」「土豆到齐了吗」「还差哪个档口」
+        if Self.arrivalQuery(raw, q) {
+            let stall = matchedStall(in: q)
+            if stall == nil, let item = matchItem(q) {
+                return itemArrivalResult(item: item, day: day)
+            }
+            return arrivalResult(day: day, stall: stall)
         }
+
+        // 一次送一批同种菜、多个规格：「土豆三斤五斤三十斤」→ 每个规格分别告诉你是哪家
+        // 上一句已经在问某样菜时，「三斤五斤三十斤」也能直接接上
+        if let batch = Self.batchQuery(q) {
+            let rest = batch.rest.isEmpty ? ctx : batch.rest
+            if let item = matchItem(rest) {
+                return batchResult(item: item, specs: batch.specs, day: day)
+            }
+        }
+
         // 先按「数量 + 单位 + 菜名」的问法解析：五斤的土豆是谁家的 / 2筐芹菜谁要的
-        if let wq = Self.weightQuery(q), let wr = weightResult(wq, day: day) { return wr }
+        if let wq = Self.weightQuery(q) {
+            if let wr = weightResult(wq, day: day) { return wr }
+            // 省略了菜名（「再来个5斤呢」）：用上一句的菜名补上
+            if !ctx.isEmpty, let item = matchItem(ctx) {
+                var wq2 = wq
+                wq2.rest = item
+                if let wr = weightResult(wq2, day: day) { return wr }
+            }
+        }
         let r = lookup(q, raw: raw, day: day)
         if r.kind != .none { return r }
-        if q0 != q { return lookup(q0, raw: raw, day: day) }
-        return r
+        // 这句完全没头没尾（「还有呢」「再看看」）：把上一句的结果再说一遍，别答非所问
+        if !ctx.isEmpty, let item = matchItem(ctx) {
+            var again = itemResult(item, day: day)
+            again.tip = "接着说「3斤」「5斤」或某个档口，我就按「" + item + "」继续查"
+            return again
+        }
+        // 认不出来就明确反问，别再硬给一个看起来像答案的结果
+        return QueryResult(kind: .none,
+                           title: q.isEmpty ? "没听清，请再说一次" : "没找到「\(raw)」",
+                           rows: [], total: 0,
+                           tip: "可以说：菜名 + 斤数，例如「3斤的土豆谁要的」")
     }
 
-    /// 语句里出现的档口名（取最长那个，避免「冰1」抢先「冰10」）
+    /// 语句里出现的档口名（取最长那个，避免「冰1」抢先「冰10」）；
+    /// 同时支持用户说中文数字（冰二）对上「冰2」这种档口
     private func matchedStall(in q: String) -> String? {
-        allStalls
-            .filter { !$0.isEmpty && (q.contains($0) || q.contains(Self.cnDigits($0))) }
+        let qCN = Self.cnDigits(q)
+        return allStalls
+            .filter { s in
+                guard !s.isEmpty else { return false }
+                if q.contains(s) { return true }
+                if qCN.contains(Self.cnDigits(s)) { return true }
+                let cn = Self.toCNDigits(s)
+                return cn != s && q.contains(cn)
+            }
             .max { $0.count < $1.count }
     }
 
-    /// 判断是不是「打标」陈述句：true=标到齐，false=取消，nil=不是打标句（含问句）
-    private static func markQuery(_ q: String) -> Bool? {
-        if q.contains("吗") || q.contains("?") || q.contains("？") || q.contains("几") { return nil }
+    /// 判断是不是「打标」陈述句：true=标到齐，false=取消，nil=不是打标句。
+    /// 关键点：用**原话**判断疑问语气（归一化会把「吗/呢」删掉，以前会把问句当成命令执行）
+    private static func markQuery(raw: String, q: String) -> Bool? {
+        if raw.contains("吗") || raw.contains("?") || raw.contains("？") || raw.contains("呢")
+            || raw.contains("几") || raw.contains("多少") || raw.contains("有没有") { return nil }
         if q.contains("没到齐") || q.contains("未到齐") || q.contains("取消到齐")
-            || q.contains("取消到货") || q.contains("没到") { return false }
-        if q.contains("到齐了") || q.contains("已经到齐") || q.contains("到齐") { return true }
-        if q.contains("到了") || q.contains("到货了") || q.contains("已到") { return true }
+            || q.contains("取消到货") || q.contains("没到") || q.contains("没来") { return false }
+        if q.contains("到齐") || q.contains("到了") || q.contains("到货") || q.contains("已到") { return true }
         return nil
     }
 
-    /// 名称匹配：先精确，再取「最长被包含」，避免 芹菜 抢走 芹菜段
+    /// 是不是在问到货情况（问句、陈述句都算）
+    private static func arrivalQuery(_ raw: String, _ q: String) -> Bool {
+        let keys = ["到齐", "到货", "齐了", "缺货", "没到", "没来", "没送", "少货", "到没到"]
+        if keys.contains(where: { q.contains($0) }) { return true }
+        if raw.contains("齐") && (raw.contains("吗") || raw.contains("没") || raw.contains("?")) { return true }
+        return false
+    }
+
+    /// 常见别称、口语说法 → 表里的标准菜名
+    static let itemAliases: [(String, String)] = [
+        ("西红柿", "柿子"), ("番茄", "柿子"), ("洋柿子", "柿子"), ("西红市", "柿子"),
+        ("马铃薯", "土豆"), ("洋芋", "土豆"), ("地蛋", "土豆"),
+        ("洋葱", "黄圆葱"), ("圆葱", "黄圆葱"), ("葱头", "黄圆葱"),
+        ("蒜薹", "蒜苔"), ("蒜台", "蒜苔"),
+        ("有机花菜", "有机菜花"), ("花菜", "有机菜花"), ("菜花", "有机菜花"),
+        ("豆芽", "绿豆芽"),
+        ("辣椒", "尖椒"), ("青辣椒", "青椒"),
+        ("圆生菜", "球生菜"),
+        ("甘蓝", "紫甘蓝"), ("紫包菜", "紫甘蓝"),
+        ("萝卜", "白萝卜"), ("水萝卜", "白萝卜"),
+        ("莴笋", "莴苣肉"), ("莴苣", "莴苣肉"),
+        ("玉米", "鲜黄玉米")
+    ]
+
+    private func aliasHit(in q: String) -> String? {
+        guard !q.isEmpty else { return nil }
+        for pair in Self.itemAliases.sorted(by: { $0.0.count > $1.0.count }) {
+            guard q.contains(pair.0) else { continue }
+            if let hit = allItems.first(where: { $0 == pair.1 }) { return hit }
+            if let hit = allItems.first(where: { $0.contains(pair.1) }) { return hit }
+        }
+        return nil
+    }
+
+    /// 同音兜底匹配：土地 → 土豆、琴菜 → 芹菜
+    static func pinyinBest(_ q: String, items: [String]) -> String? {
+        let qp = TextCorrector.pinyin(q)
+        guard qp.count >= 3 else { return nil }
+        var bestWord: String? = nil
+        var bestDist = 99
+        for w in items where w.count >= 2 {
+            let wp = TextCorrector.pinyin(w)
+            guard !wp.isEmpty, abs(wp.count - qp.count) <= 1 else { continue }
+            let d = TextCorrector.editDistance(qp, wp)
+            guard d <= 1, d <= bestDist else { continue }
+            if d < bestDist || bestWord == nil || w.count < (bestWord ?? "").count {
+                bestDist = d
+                bestWord = w
+            }
+        }
+        return bestWord
+    }
+
+    /// 名称匹配：精确 → 别名 → 最长被包含 → 菜名包含查询 → 同音兜底
     private func matchItem(_ q: String) -> String? {
+        guard !q.isEmpty else { return nil }
         if let e = allItems.first(where: { $0 == q }) { return e }
-        let hits = allItems.filter { $0.count >= 2 && q.contains($0) }.sorted { $0.count > $1.count }
-        if let h = hits.first { return h }
-        return allItems.first(where: { $0.contains(q) })
+        if let a = aliasHit(in: q) { return a }
+        if let h = allItems.filter({ $0.count >= 2 && q.contains($0) }).max(by: { $0.count < $1.count }) {
+            return h
+        }
+        if let c = allItems.filter({ $0.contains(q) }).min(by: { $0.count < $1.count }) {
+            return c
+        }
+        if q.count >= 2, q.count <= 6, let p = Self.pinyinBest(q, items: allItems) { return p }
+        return nil
     }
 
     private func lookup(_ q: String, raw: String, day: String) -> QueryResult {
@@ -631,21 +880,6 @@ final class SortingStore: ObservableObject {
             }
             return QueryResult(kind: .dayTotal, title: "当日合计", rows: [], total: dayTotal(day))
         }
-
-        // 到货核对：「货都到齐了吗」「冰2到齐了吗」
-        if raw.contains("到齐") || raw.contains("到货") || raw.contains("齐了") || raw.contains("缺货")
-            || (raw.contains("齐") && (raw.contains("吗") || raw.contains("没"))) {
-            let stall = allStalls
-                .filter { q.contains($0) || q.contains(Self.cnDigits($0)) }
-                .max { $0.count < $1.count }
-            return arrivalResult(day: day, stall: stall)
-        }
-
-        // 「五斤的土豆是谁家的」这类：数量 + 菜品 → 谁要的
-        if let wq = Self.weightQuery(q), let r = weightResult(wq, day: day) {
-            return r
-        }
-
         if let item = allItems.first(where: { $0 == q }) {
             return itemResult(item, day: day)
         }
@@ -663,13 +897,46 @@ final class SortingStore: ObservableObject {
 
     /// 菜品结果，附带名字相近的其它菜品（土豆 → 大土豆 / 小土豆 / 土豆片…）
     private func itemResult(_ item: String, day: String) -> QueryResult {
+        let rows = distribution(item, day: day)
         let nearby = allItems
             .filter { $0 != item && ($0.contains(item) || item.contains($0)) }
             .sorted { $0.count < $1.count }
-        return QueryResult(kind: .item, title: item,
-                           rows: distribution(item, day: day),
-                           total: itemTotal(item, day: day),
-                           nearby: Array(nearby.prefix(8)))
+        var r = QueryResult(kind: .item, title: item,
+                            rows: rows,
+                            total: itemTotal(item, day: day),
+                            nearby: Array(nearby.prefix(8)),
+                            item: item)
+        if !rows.isEmpty {
+            let arrived = rows.filter { isArrived($0.name, day: day) }.count
+            r.tip = "已标到齐 " + String(arrived) + "/" + String(rows.count) + " 个档口"
+        }
+        return r
+    }
+
+    /// 「土豆到齐了吗」：按菜品看各档口到齐情况，没到齐的排前面
+    private func itemArrivalResult(item: String, day: String) -> QueryResult {
+        let rows = distribution(item, day: day).sorted { a, b in
+            let am = isArrived(a.name, day: day)
+            let bm = isArrived(b.name, day: day)
+            if am != bm { return !am }
+            return a.name < b.name
+        }
+        let arrived = rows.filter { isArrived($0.name, day: day) }.count
+        var r = QueryResult(kind: .item,
+                            title: item + " 到齐 " + String(arrived) + "/" + String(rows.count),
+                            rows: rows,
+                            total: itemTotal(item, day: day),
+                            item: item)
+        let pending = rows.filter { !isArrived($0.name, day: day) }.map { $0.name }
+        if rows.isEmpty {
+            r.tip = "今天没有「" + item + "」的分货记录"
+        } else if pending.isEmpty {
+            r.tip = "所有档口都已标到齐"
+        } else {
+            r.tip = "还没标到齐：" + pending.prefix(6).joined(separator: "、")
+                + (pending.count > 6 ? " 等 " + String(pending.count) + " 个" : "")
+        }
+        return r
     }
 
     /// 到货核对结果
@@ -722,7 +989,8 @@ final class SortingStore: ObservableObject {
         return QueryResult(kind: .weight, title: title, rows: rows,
                            total: rows.reduce(0) { $0 + $1.qty },
                            nearby: Array(nearby.prefix(6)),
-                           approximate: approximate)
+                           approximate: approximate,
+                           item: item)
     }
 
     // MARK: - 一次分一批货
@@ -784,12 +1052,37 @@ final class SortingStore: ObservableObject {
         }
         addPicks(newPicks, day: day)
         let jin = specs.filter { $0.unit == "斤" }.reduce(0) { $0 + $1.qty }
-        return QueryResult(kind: .batch, title: item, rows: [], total: jin, lines: lines)
+        return QueryResult(kind: .batch, title: item, rows: [], total: jin, lines: lines, item: item)
     }
 
     // MARK: - 持久化
 
+    /// 写盘防抖：改一个数字不再整库编码+落盘（那是输入时卡顿的大头），
+    /// 攒 0.4 秒、在后台队列写一次；进后台或退出前会强制 flush，数据不会丢。
+    private var pendingSave: DispatchWorkItem?
+
     private func save() {
+        pendingSave?.cancel()
+        // 快照值类型，字典是 COW，这里成本极低
+        let p = Persist(days: days, extraItems: extraItems, extraStalls: extraStalls,
+                        arrived: arrived, picks: picks)
+        let url = fileURL
+        let work = DispatchWorkItem {
+            do {
+                let data = try JSONEncoder().encode(p)
+                try data.write(to: url, options: .atomic)
+            } catch {
+                print("保存失败: \(error)")
+            }
+        }
+        pendingSave = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    /// 立即落盘（切后台、被系统回收前调用）
+    func flush() {
+        pendingSave?.cancel()
+        pendingSave = nil
         do {
             let p = Persist(days: days, extraItems: extraItems, extraStalls: extraStalls,
                             arrived: arrived, picks: picks)
