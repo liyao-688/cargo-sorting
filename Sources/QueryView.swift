@@ -1,190 +1,852 @@
 import SwiftUI
 
-/// 语音查询：说菜名 → 播报各档口分配；说档口名 → 播报当日菜品；全程离线
+/// 一条聊天消息：用户说的话，或系统的查询结果
+struct ChatMessage: Identifiable {
+    let id = UUID()
+    let isUser: Bool
+    let text: String
+    let result: QueryResult?
+}
+
+/// 查询页（微信式）：
+/// - 上面是对话，问题在右、结果在左，自动滚到最新一条
+/// - 底部一条输入栏：左边切键盘/麦克风，中间「按住 说话」或打字框
+/// - 分货记录收在输入栏上方一条，点开才看清单
 struct QueryView: View {
     @EnvironmentObject var store: SortingStore
     @StateObject private var speech = SpeechManager()
 
     @State private var date = Date()
-    @State private var result: QueryResult? = nil
-    @State private var textQuery = ""
+    @State private var didInitDate = false
+    @State private var messages: [ChatMessage] = []
+    @State private var keyboardMode = false
+    @State private var draft = ""
     @State private var holdActive = false
+    @State private var showPicks = false
+    @State private var showHelp = false
+    @State private var consumedTranscript = ""
 
     private var day: String { SortingStore.dayKey(of: date) }
+    private var vocab: [String] { store.allItems + store.allStalls }
+
+    private let examples = [
+        "土豆三斤五斤三十斤",
+        "3斤的土豆哪个档口",
+        "货都到齐了吗",
+        "举3到齐了",
+        "今天合计"
+    ]
 
     var body: some View {
         NavigationView {
+            VStack(spacing: 0) {
+                dateBar
+                Divider()
+                chatList
+                if let err = speech.errorMessage {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundColor(Theme.ruby)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                        .background(Theme.ruby.opacity(0.06))
+                }
+                picksBar
+                inputBar
+            }
+            .navigationTitle("查询")
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                if !didInitDate {
+                    didInitDate = true
+                    date = store.date(forDay: store.defaultDay)
+                }
+            }
+            .onChange(of: day) { _ in
+                // 换日期就重开一段对话，免得把前一天的答复混进来
+                messages.removeAll()
+            }
+            .onChange(of: speech.isListening) { listening in
+                if !listening {
+                    let t = speech.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty && t != consumedTranscript {
+                        consumedTranscript = t
+                        send(t)
+                    }
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button { showHelp = true } label: {
+                        Image(systemName: "questionmark.circle")
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Menu {
+                        Button { date = Date() } label: { Label("今天", systemImage: "calendar") }
+                        if !store.activeDays.isEmpty {
+                            Divider()
+                            ForEach(store.activeDays.reversed(), id: \.self) { d in
+                                Button {
+                                    date = store.date(forDay: d)
+                                } label: {
+                                    Text(String(d.dropFirst(5)) + "（" + String(store.cells(on: d).count) + " 条）")
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("选择日期", systemImage: "calendar")
+                    }
+                }
+            }
+            .sheet(isPresented: $showPicks) {
+                picksSheet.environmentObject(store)
+            }
+            .sheet(isPresented: $showHelp) {
+                helpSheet
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    // MARK: - 顶部日期条
+
+    private var dateBar: some View {
+        HStack(spacing: 8) {
+            DatePicker("查询日期", selection: $date, displayedComponents: .date)
+                .datePickerStyle(.compact)
+            let n = store.cells(on: day).count
+            Text(n > 0 ? "\(n) 条" : "无数据")
+                .font(Theme.num(12, weight: .semibold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background((n > 0 ? Theme.amber : Color.secondary).opacity(0.13))
+                .foregroundColor(n > 0 ? Theme.amberDeep : .secondary)
+                .clipShape(Capsule())
+            Spacer()
+            if day != SortingStore.dayKey(of: Date()) {
+                Button("今天") { date = Date() }
+                    .font(.subheadline)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+    }
+
+    // MARK: - 对话区
+
+    private var chatList: some View {
+        ScrollViewReader { proxy in
             ScrollView {
-                VStack(spacing: 16) {
-                    DatePicker("查询日期", selection: $date, in: ...Date(), displayedComponents: .date)
-                        .datePickerStyle(.compact)
-                        .padding(.horizontal)
-
-                    VStack(spacing: 10) {
-                        Image(systemName: speech.isListening ? "waveform.circle.fill" : "mic.circle.fill")
-                            .font(.system(size: 84))
-                            .foregroundColor(speech.isListening ? .red : .orange)
-                            .scaleEffect(speech.isListening ? 1.12 : 1.0)
-                            .animation(.easeInOut(duration: 0.15), value: speech.isListening)
-                        Text(speech.isListening ? "正在聆听… 松开结束" : "按住说话，松开查询")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
+                LazyVStack(spacing: 12) {
+                    if messages.isEmpty { emptyHint }
+                    ForEach(messages) { m in
+                        messageRow(m)
                     }
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { _ in
-                                if !holdActive {
-                                    holdActive = true
-                                    result = nil
-                                    speech.startListening(contextual: store.allItems + store.allStalls)
-                                }
+                    Color.clear.frame(height: 1).id("BOTTOM")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+            }
+            .onChange(of: messages.count) { _ in
+                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("BOTTOM", anchor: .bottom) }
+            }
+            .onChange(of: keyboardMode) { _ in
+                withAnimation { proxy.scrollTo("BOTTOM", anchor: .bottom) }
+            }
+            .onChange(of: speech.isListening) { listening in
+                if listening { withAnimation { proxy.scrollTo("BOTTOM", anchor: .bottom) } }
+            }
+        }
+    }
+
+    private var emptyHint: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(Theme.amberGradient)
+                    .frame(width: 74, height: 74)
+                    .shadow(color: Theme.amberDeep.opacity(0.28), radius: 14, x: 0, y: 8)
+                Image(systemName: "waveform")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundColor(.white)
+            }
+            .padding(.top, 8)
+
+            VStack(spacing: 4) {
+                Text("按住下面说话，我来查")
+                    .font(.headline)
+                Text("也可以点左下角键盘打字，问法随便说")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+
+            VStack(spacing: 8) {
+                ForEach(examples, id: \.self) { ex in
+                    Button { send(ex) } label: {
+                        HStack(spacing: 9) {
+                            Image(systemName: "quote.bubble.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Theme.amber)
+                            Text(ex)
+                                .font(.subheadline)
+                                .foregroundColor(.primary)
+                            Spacer(minLength: 4)
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color(.systemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.top, 2)
+
+            Text("识别和播报都在手机本地完成，不联网")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+        .padding(.vertical, 18)
+        .padding(.horizontal, 2)
+    }
+
+    @ViewBuilder
+    private func messageRow(_ m: ChatMessage) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            if m.isUser {
+                Spacer(minLength: 44)
+                Text(m.text)
+                    .font(.body)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 10)
+                    .background(Theme.amberGradient)
+                    .foregroundColor(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .shadow(color: Theme.amberDeep.opacity(0.18), radius: 8, x: 0, y: 3)
+                avatar("person.fill", tint: Theme.amber, solid: true)
+            } else {
+                avatar("waveform", tint: Theme.ink, solid: false)
+                VStack(alignment: .leading, spacing: 6) {
+                    if let r = m.result { resultBody(r) }
+                    botFooter
+                }
+                .padding(13)
+                .background(Color(.systemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+                )
+                .shadow(color: Color.black.opacity(0.06), radius: 10, x: 0, y: 4)
+                Spacer(minLength: 24)
+            }
+        }
+    }
+
+    private func avatar(_ symbol: String, tint: Color, solid: Bool) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 7)
+                .fill(solid ? tint.opacity(0.15) : Color(.tertiarySystemBackground))
+            Image(systemName: symbol)
+                .font(.system(size: 16))
+                .foregroundColor(tint)
+        }
+        .frame(width: 34, height: 34)
+    }
+
+    private var botFooter: some View {
+        HStack(spacing: 14) {
+            Button { speech.replay() } label: {
+                Label("再听一遍", systemImage: "speaker.waveform")
+                    .font(.caption)
+            }
+            .buttonStyle(.plain)
+            .foregroundColor(Theme.amberDeep)
+            if speech.isSpeaking {
+                Button { speech.stopSpeaking() } label: {
+                    Label("停止播报", systemImage: "stop.circle")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(Theme.ruby)
+            }
+            Spacer()
+        }
+    }
+
+    // MARK: - 结果气泡内容
+
+    @ViewBuilder
+    private func resultBody(_ r: QueryResult) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(r.title.isEmpty ? "查询结果" : r.title)
+                    .font(.headline)
+                    .foregroundColor(r.didMark ? Theme.jade : .primary)
+                Spacer()
+                Text(kindLabel(r.kind))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+
+            if r.kind == .batch {
+                batchBody(r)
+            } else if r.kind == .arrival, let info = r.arrival {
+                arrivalBody(info)
+            } else if r.kind == .none {
+                Text("没有找到相关菜品或档口")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            } else {
+                if r.kind == .weight {
+                    Text(r.approximate
+                         ? "没有正好「\(r.title)」的，下面是实际分配（最接近的排前）"
+                         : "\(r.rows.count) 家档口拿到这个数")
+                        .font(.subheadline)
+                        .foregroundColor(r.approximate ? Theme.amberDeep : .secondary)
+                } else {
+                    Text("合计：\(fmtQty(r.total)) 斤")
+                        .font(.subheadline.bold())
+                        .foregroundColor(Theme.amberDeep)
+                }
+                if r.rows.isEmpty {
+                    Text("没有匹配的记录")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                } else {
+                    Divider()
+                    ForEach(r.rows) { row in
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(row.name)
+                                .font(.body)
+                            if !row.note.isEmpty {
+                                // 备注跟数量同字号、带括号，现场一眼能看到第二笔
+                                Text(row.noteText)
+                                    .font(.body)
+                                    .foregroundColor(Theme.amberDeep)
                             }
-                            .onEnded { _ in
-                                holdActive = false
-                                speech.stopListening()
-                            }
-                    )
-                    .padding(.top, 4)
-
-                    if !speech.transcript.isEmpty {
-                        Text("听到：\(speech.transcript)")
-                            .font(.headline)
-                            .padding(.horizontal)
+                            Spacer()
+                            Text(row.text)
+                                .font(.body.bold())
+                        }
                     }
+                }
+            }
 
-                    if let err = speech.errorMessage {
-                        Text(err)
-                            .font(.footnote)
-                            .foregroundColor(.red)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal)
-                    }
-
-                    HStack {
-                        TextField("也可以打字：白菜 / 冰2", text: $textQuery)
-                            .textFieldStyle(.roundedBorder)
-                            .onSubmit { run(textQuery) }
-                        Button("查询") { run(textQuery) }
-                            .buttonStyle(.borderedProminent)
-                    }
-                    .padding(.horizontal)
-
-                    if let r = result {
-                        resultCard(r)
-                        HStack(spacing: 12) {
-                            if speech.isSpeaking {
-                                Button { speech.stopSpeaking() } label: {
-                                    Label("停止播报", systemImage: "stop.circle.fill")
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.red)
-                            }
-                            if !speech.lastSpokenText.isEmpty {
-                                Button { speech.replay() } label: {
-                                    Label("再听一遍", systemImage: "speaker.waveform.fill")
-                                }
-                                .buttonStyle(.bordered)
+            if !r.nearby.isEmpty {
+                Divider()
+                Text("名字相近的菜品")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(r.nearby, id: \.self) { name in
+                            Button { send(name) } label: {
+                                Text(name)
+                                    .font(.subheadline)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.amber.opacity(0.12))
+                                    .foregroundColor(Theme.amberDeep)
+                                    .clipShape(Capsule())
                             }
                         }
                     }
+                }
+            }
+        }
+    }
 
-                    Text("按住麦克风说话、松开即查询（微信式）；播报中可随时点「停止播报」。\n语音识别与播报全程在手机本地完成，不联网。\n说菜名（如“白菜”）查各档口分配；说档口名（如“冰2”）查当日菜品；说“今天合计”查总量。\n首次使用请允许麦克风和语音识别权限；若提示不支持离线识别，请到 设置→通用→键盘 开启“听写”。")
+    // MARK: - 一次分一批货
+
+    @ViewBuilder
+    private func batchBody(_ r: QueryResult) -> some View {
+        let dayItemTotal = store.itemTotal(r.title, day: day)
+        let exactCount = r.lines.filter { $0.exact }.count
+        VStack(alignment: .leading, spacing: 8) {
+            Text("\(exactCount) 份 · 合计 \(fmtQty(r.total)) 斤")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            ForEach(r.lines.indices, id: \.self) { i in
+                let line = r.lines[i]
+                if line.exact {
+                    pickRow(item: r.title, line: line)
+                } else {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text(line.text)
+                                .font(.subheadline.bold())
+                                .foregroundColor(Theme.amberDeep)
+                                .frame(minWidth: 56, alignment: .leading)
+                            Text("没有档口要这个规格")
+                                .font(.caption)
+                                .foregroundColor(Theme.ruby)
+                            Spacer()
+                        }
+                        if !line.nearest.isEmpty {
+                            Text("最近的是：" + line.nearest.map { $0.name + " " + $0.text }.joined(separator: "、"))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+            }
+            if r.total > 0 && abs(dayItemTotal - r.total) > 0.01 {
+                Divider()
+                Text("当日\(r.title)合计 \(fmtQty(dayItemTotal)) 斤，这一单 \(fmtQty(r.total)) 斤，"
+                     + (dayItemTotal > r.total ? "还差 " : "多了 ") + fmtQty(abs(dayItemTotal - r.total)) + " 斤")
+                    .font(.caption)
+                    .foregroundColor(dayItemTotal > r.total ? Theme.amberDeep : .secondary)
+            }
+        }
+    }
+
+    /// 一行 = 一「份」货分给一家档口，点一下就是已分好
+    @ViewBuilder
+    private func pickRow(item: String, line: BatchLine) -> some View {
+        let p = store.pickList(on: day).first {
+            $0.item == item && $0.stall == line.stall
+                && $0.unit == line.unit && abs($0.qty - line.qty) < 0.01 && $0.seq == line.seq
+        }
+        Button {
+            if let p = p { store.togglePick(p.id, day: day) }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: (p?.done ?? false) ? "checkmark.square.fill" : "square")
+                    .font(.body)
+                    .foregroundColor((p?.done ?? false) ? Theme.jade : .secondary)
+                Text(line.text)
+                    .font(.subheadline.bold())
+                    .foregroundColor(Theme.amberDeep)
+                    .frame(minWidth: 52, alignment: .leading)
+                Text(line.stallText)
+                    .font(.body.bold())
+                    .strikethrough(p?.done ?? false)
+                if !line.note.isEmpty {
+                    // 括号里的备注跟档口名同样大，不缩成小字
+                    Text("（备注：\(line.note)）")
+                        .font(.body)
+                        .foregroundColor(Theme.amberDeep)
+                }
+                Spacer()
+                if p?.done ?? false {
+                    Text("已分")
+                        .font(.caption2)
+                        .foregroundColor(Theme.jade)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 分货记录（收在输入栏上方）
+
+    @ViewBuilder
+    private var picksBar: some View {
+        let s = store.pickSummary(day: day)
+        if s.count > 0 {
+            Button { showPicks = true } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "checklist")
+                        .foregroundColor(Theme.amberDeep)
+                    Text("今日分货")
+                        .font(.subheadline.bold())
+                    Text("已分 \(s.done)/\(s.count) 笔 · 合计 \(fmtQty(s.total)) 斤")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Image(systemName: "chevron.right")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding()
                 }
-                .padding(.bottom, 24)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color(.secondarySystemBackground))
             }
-            .navigationTitle("语音查询")
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var picksSheet: some View {
+        let list = store.pickList(on: day)
+        let s = store.pickSummary(day: day)
+        return NavigationView {
+            List {
+                Section {
+                    HStack {
+                        Text("已分 \(s.done)/\(s.count) 笔")
+                        Spacer()
+                        Text("合计 \(fmtQty(s.total)) 斤")
+                            .foregroundColor(Theme.amberDeep)
+                    }
+                    .font(.subheadline)
+                    if s.done < s.count {
+                        Button("全部标为已分") { store.markAllPicksDone(day: day) }
+                            .font(.subheadline)
+                    }
+                }
+                Section {
+                    ForEach(list) { p in
+                        Button { store.togglePick(p.id, day: day) } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: p.done ? "checkmark.square.fill" : "square")
+                                    .foregroundColor(p.done ? Theme.jade : .secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(p.item + " " + p.text)
+                                        .strikethrough(p.done)
+                                        .foregroundColor(p.done ? .secondary : .primary)
+                                    Text("→ " + p.stallText + "   " + p.time)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("今日分货记录")
             .navigationBarTitleDisplayMode(.inline)
-            .onChange(of: speech.isListening) { listening in
-                if !listening && !speech.transcript.isEmpty {
-                    run(speech.transcript)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { showPicks = false }
                 }
             }
         }
         .navigationViewStyle(.stack)
     }
 
-    @ViewBuilder
-    private func resultCard(_ r: QueryResult) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(r.title.isEmpty ? "查询结果" : r.title)
-                    .font(.title2.bold())
-                Spacer()
-                Text(kindLabel(r.kind))
-                    .font(.caption)
+    // MARK: - 底部输入栏（微信式）
+
+    private var inputBar: some View {
+        HStack(spacing: 8) {
+            Button { keyboardMode.toggle() } label: {
+                Image(systemName: keyboardMode ? "mic.fill" : "keyboard")
+                    .font(.system(size: 21))
                     .foregroundColor(.secondary)
+                    .frame(width: 36, height: 40)
             }
-            if r.kind == .none {
-                Text("没有找到相关菜品或档口")
-                    .foregroundColor(.secondary)
+            .buttonStyle(.plain)
+
+            if keyboardMode {
+                TextField("打字查询：土豆三斤五斤三十斤", text: $draft)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
+                    .background(Color(.secondarySystemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .submitLabel(.send)
+                    .onSubmit { commitDraft() }
+                Button("发送") { commitDraft() }
+                    .font(.subheadline.bold())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? Color.secondary.opacity(0.25) : Theme.amber)
+                    .foregroundColor(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             } else {
-                Text("合计：\(fmtQty(r.total)) 斤")
-                    .font(.title3.bold())
-                    .foregroundColor(.orange)
-                if !r.rows.isEmpty {
-                    Divider()
-                    ForEach(r.rows) { row in
-                        HStack {
-                            Text(row.name)
-                                .font(.body)
-                            if !row.note.isEmpty {
-                                Text(row.note)
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            Text(fmtQty(row.qty) + "斤")
-                                .font(.body.bold())
-                        }
-                    }
+                talkButton
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .background(.ultraThinMaterial)
+        .overlay(
+            Rectangle()
+                .fill(Color.primary.opacity(0.06))
+                .frame(height: 0.5),
+            alignment: .top
+        )
+    }
+
+    private var talkButton: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(speech.isListening ? Theme.ruby.opacity(0.12) : Color(.secondarySystemBackground))
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(speech.isListening ? Theme.ruby.opacity(0.4) : Color.primary.opacity(0.06),
+                        lineWidth: 1)
+            if speech.isListening {
+                HStack(spacing: 10) {
+                    levelBars
+                    Text("松开发送")
+                        .font(.subheadline.bold())
+                        .foregroundColor(Theme.ruby)
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(Theme.amber)
+                    Text("按住 说话")
+                        .font(.subheadline.bold())
+                        .foregroundColor(Theme.ink)
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding()
-        .background(Color(.secondarySystemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .padding(.horizontal)
+        .frame(height: 42)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    if !holdActive {
+                        holdActive = true
+                        speech.startListening(contextual: vocab)
+                    }
+                }
+                .onEnded { _ in
+                    holdActive = false
+                    speech.stopListening()
+                }
+        )
+    }
+
+    /// 微信式音量条：说话越大声，条越高，确认麦克风真的在收
+    private var levelBars: some View {
+        HStack(spacing: 3) {
+            ForEach(0..<7) { i in
+                let mid = 3.0 - abs(Double(i) - 3.0)
+                Capsule()
+                    .fill(Theme.ruby.opacity(0.8))
+                    .frame(width: 3,
+                           height: CGFloat(5 + mid * 3) * CGFloat(0.35 + Double(speech.level) * 1.2))
+            }
+        }
+        .frame(height: 26)
+        .animation(.easeOut(duration: 0.12), value: speech.level)
+    }
+
+    private func commitDraft() {
+        let t = draft
+        draft = ""
+        send(t)
+    }
+
+    // MARK: - 到货核对
+
+    @ViewBuilder
+    private func arrivalBody(_ info: ArrivalInfo) -> some View {
+        let marked = info.expectedStalls.filter { info.arrivedMarked.contains($0) }.count
+        VStack(alignment: .leading, spacing: 8) {
+            if let stall = info.stall {
+                Text("\(stall)：\(info.filled) 样有数量，共 \(info.totalCells) 条记录")
+                    .font(.subheadline)
+                Text(store.isArrived(stall, day: info.day) ? "已标记「货已到齐」" : "还没标记「货已到齐」")
+                    .font(.subheadline)
+                    .foregroundColor(store.isArrived(stall, day: info.day) ? Theme.jade : Theme.amberDeep)
+            } else {
+                Text("应有档口 \(info.expectedStalls.count) 个，已标到齐 \(marked) 个")
+                    .font(.subheadline)
+                ProgressView(value: Double(marked),
+                             total: Double(max(info.expectedStalls.count, 1)))
+                    .tint(Theme.jade)
+                if !info.noData.isEmpty {
+                    Text("整条还没录（\(info.noData.count) 个）：" + info.noData.prefix(8).joined(separator: "、"))
+                        .font(.subheadline)
+                        .foregroundColor(Theme.ruby)
+                }
+            }
+
+            if !info.notedOnly.isEmpty || !info.missing.isEmpty {
+                DisclosureGroup {
+                    ForEach(info.notedOnly.indices, id: \.self) { i in
+                        let row = info.notedOnly[i]
+                        Text("· " + row.name.replacingOccurrences(of: "·", with: " ") + row.noteText)
+                            .font(.subheadline)
+                    }
+                    ForEach(info.missing.indices, id: \.self) { i in
+                        let row = info.missing[i]
+                        Text("· " + row.name + "（上次 " + fmtQty(row.qty) + " 斤）")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                } label: {
+                    Text(detailLabel(info))
+                        .font(.caption)
+                        .foregroundColor(Theme.amberDeep)
+                }
+            }
+            if info.stall == nil && !info.unmarked.isEmpty {
+                Text("还没标到齐的档口（\(info.unmarked.count)）")
+                    .font(.caption)
+                Text(info.unmarked.prefix(12).joined(separator: "、"))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            if info.stall == nil && info.noData.isEmpty && info.notedOnly.isEmpty
+                && info.missing.isEmpty && info.unmarked.isEmpty {
+                Label("都齐了", systemImage: "checkmark.seal.fill")
+                    .font(.subheadline)
+                    .foregroundColor(Theme.jade)            }
+        }
+    }
+
+    private func detailLabel(_ info: ArrivalInfo) -> String {
+        var parts: [String] = []
+        if !info.notedOnly.isEmpty {
+            parts.append(String(info.notedOnly.count) + " 条只写备注没斤数")
+        }
+        if !info.missing.isEmpty {
+            parts.append("比上一日少 " + String(info.missing.count) + " 样")
+        }
+        return "查看明细：" + parts.joined(separator: "，")
+    }
+
+    private var helpSheet: some View {
+        NavigationView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("能问什么").font(.headline)
+                    Text("· 说菜名（白菜）→ 各档口分别要多少\n"
+                         + "· 说档口（冰2）→ 这个档口当日所有菜\n"
+                         + "· 说「1斤的土豆哪个档口」→ 直接答是谁家要的\n"
+                         + "· 送货来了说「土豆三斤五斤三十斤」→ 每个规格各答一家，点一下就是已分好\n"
+                         + "· 说「举3到齐了」→ 直接把该档口标成已到齐；说「货都到齐了吗」→ 查还差哪几个\n"
+                         + "· 说「今天合计」→ 当日总斤数")
+                        .font(.subheadline)
+                    Text("用法").font(.headline)
+                    Text("· 底部「按住 说话」松开即查询，说话时能看到音量条；点左下角键盘图标可以打字\n"
+                         + "· 每条答复下面有「再听一遍」，播报中点「停止播报」\n"
+                         + "· 输入栏上方「今日分货」点开能看到当天每一笔记录，勾一下就标已分")
+                        .font(.subheadline)
+                    Text("权限").font(.headline)
+                    Text("首次使用请允许麦克风和语音识别；若提示不支持离线识别，请到 设置→通用→键盘 开启「听写」。识别与播报全程在本机完成，不联网。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+                .padding()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .navigationTitle("查询用法")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { showHelp = false }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
     }
 
     private func kindLabel(_ kind: QueryResult.Kind) -> String {
         switch kind {
-        case .item: return "菜品 → 档口"
-        case .stall: return "档口 → 菜品"
+        case .item: return "菜品→档口"
+        case .stall: return "档口→菜品"
         case .dayTotal: return "当日总量"
+        case .weight: return "谁家要的"
+        case .batch: return "一次分货"
+        case .arrival: return "到货核对"
         case .none: return ""
         }
     }
 
-    private func run(_ raw: String) {
-        let r = store.search(raw, day: day)
-        result = r
+    // MARK: - 执行查询
+
+    private func send(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return }
+        // 先用词表纠正同音/近形错字，再查询（气泡里也用纠正后的文字）
+        let fixed = TextCorrector.corrected(text, vocab: vocab)
+        let r = store.search(fixed, day: day)
+        messages.append(ChatMessage(isUser: true, text: fixed, result: nil))
+        messages.append(ChatMessage(isUser: false, text: "", result: r))
         speech.speak(speakText(r))
     }
 
+    /// 播报文案：档口名后统一加逗号，避免「举3」和「5斤」连读成「举35斤」
     private func speakText(_ r: QueryResult) -> String {
         switch r.kind {
         case .none:
             return "没有找到相关菜品或档口"
         case .dayTotal:
-            return "当日合计\(fmtQty(r.total))斤"
+            return "当日合计，\(fmtQty(r.total))斤"
         case .item:
-            if r.rows.isEmpty { return "\(r.title)今天没有分配" }
+            if r.rows.isEmpty {
+                var s = "\(r.title)，今天没有分配"
+                if !r.nearby.isEmpty { s += "。相近的还有\(r.nearby.prefix(3).joined(separator: "，"))" }
+                return s
+            }
             let head = "\(r.title)，合计\(fmtQty(r.total))斤。"
-            let parts = r.rows.prefix(6).map { "\($0.name)\(fmtQty($0.qty))斤" }
+            let parts = r.rows.prefix(6).map { "\($0.name)，\($0.text)" }
             let tail = r.rows.count > 6 ? "，等\(r.rows.count)个档口" : ""
-            return head + parts.joined(separator: "，") + tail
+            var s = head + parts.joined(separator: "；") + tail
+            if !r.nearby.isEmpty {
+                s += "。相近的还有\(r.nearby.prefix(3).joined(separator: "，"))"
+            }
+            return s
         case .stall:
-            if r.rows.isEmpty { return "\(r.title)今天没有要货" }
+            if r.rows.isEmpty { return "\(r.title)，今天没有要货" }
             let head = "\(r.title)，共\(r.rows.count)样，合计\(fmtQty(r.total))斤。"
-            let parts = r.rows.prefix(6).map { "\($0.name)\(fmtQty($0.qty))斤" }
+            let parts = r.rows.prefix(6).map { "\($0.name)，\($0.text)" }
             let tail = r.rows.count > 6 ? "，等\(r.rows.count)样菜" : ""
-            return head + parts.joined(separator: "，") + tail
+            return head + parts.joined(separator: "；") + tail
+        case .weight:
+            if r.rows.isEmpty {
+                var s = "没有找到\(r.title)要货的档口"
+                if !r.nearby.isEmpty { s += "。相近的菜品有\(r.nearby.prefix(3).joined(separator: "，"))" }
+                return s
+            }
+            let names = r.rows.map { $0.name }.joined(separator: "，")
+            if r.approximate {
+                return "没有正好\(r.title)的，最接近的是\(names)，分别是\(r.rows.map { fmtQty($0.qty) + $0.unit }.joined(separator: "，"))"
+            }
+            return "\(r.title)，是\(names)要的，共\(r.rows.count)家"
+        case .batch:
+            var parts: [String] = ["\(r.title)，\(r.lines.filter { $0.exact }.count) 份"]
+            for line in r.lines where line.exact {
+                parts.append("\(line.text)，\(line.stallText)")
+            }
+            for line in r.lines where !line.exact {
+                parts.append("\(line.text) 没有档口要")
+            }
+            let dayItemTotal = store.itemTotal(r.title, day: day)
+            if r.total > 0 && dayItemTotal > r.total + 0.01 {
+                parts.append("当日合计还差 \(fmtQty(dayItemTotal - r.total)) 斤")
+            }
+            return parts.joined(separator: "。")
+        case .arrival:
+            guard let info = r.arrival else { return "没有核对数据" }
+            var parts: [String] = []
+            if r.didMark {
+                parts.append(r.markedStall + (store.isArrived(r.markedStall, day: info.day) ? " 已标到齐" : " 已取消到齐"))
+                if info.unmarked.isEmpty {
+                    parts.append("所有档口都标完了")
+                } else {
+                    parts.append("还差 " + String(info.unmarked.count) + " 个档口")
+                }
+            } else if let stall = info.stall {
+                parts.append("\(stall)，" + String(info.filled) + " 样有数量")
+                parts.append(store.isArrived(stall, day: info.day) ? "已标到齐" : "还没标到齐")
+            } else if info.unmarked.isEmpty {
+                parts.append(String(info.expectedStalls.count) + " 个档口都标到齐了")
+            } else {
+                // 结论先行：现场只想听还差哪几个
+                parts.append("还差 " + String(info.unmarked.count) + " 个档口："
+                             + info.unmarked.prefix(4).joined(separator: "，"))
+            }
+            if !info.noData.isEmpty {
+                parts.append("其中 " + String(info.noData.count) + " 个整条还没录："
+                             + info.noData.prefix(3).joined(separator: "，"))
+            }
+            if !info.notedOnly.isEmpty {
+                parts.append("有 " + String(info.notedOnly.count) + " 条只写了备注没斤数")
+            }
+            return parts.joined(separator: "。")
         }
     }
 }

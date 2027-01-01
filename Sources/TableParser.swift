@@ -4,8 +4,8 @@ import Foundation
 /// 规则与电脑端 tools/convert_xls.py 保持一致，方便手机离线导入每日分拣表。
 enum TableParser {
 
-    /// 包装/件数单位：这类格子里的数字不是斤数，整格归入备注，不计斤
-    private static let packUnits: Set<Character> = ["包", "箱", "袋", "盒", "筐", "提", "扎", "件", "捆", "托"]
+    /// 包装/件数单位：这类格子按「数量 + 单位」显示（2筐、1捆），不再塞进备注
+    static let packUnitList: [String] = ["筐", "捆", "包", "箱", "袋", "盒", "提", "扎", "件", "托"]
 
     private static let skipHeaders: Set<String> = ["项目名称", "项目 名称", "合计", "总计", "名称", "菜品", "货品",
                                                      "备注", "斤数", "数量", "总斤数", "合计斤数", "总合计", "序号", "项目"]
@@ -78,35 +78,75 @@ enum TableParser {
             for (c, stall) in colStall {
                 guard c < row.count else { continue }
                 guard let split = splitCell(row[c]) else { continue }
-                if split.qty == 0 && split.note.isEmpty { continue }
-                cells.append(Cell(item: item, stall: stall, qty: split.qty, note: split.note))
+                if split.qty == 0 && split.note.isEmpty && split.unit.isEmpty { continue }
+                cells.append(Cell(item: item, stall: stall, qty: split.qty,
+                                  note: split.note, unit: split.unit))
             }
         }
         guard !cells.isEmpty else { return nil }
         return SortingStore.ImportPayload(date: date, cells: cells)
     }
 
-    /// 拆分单个格子：斤数只取第一个数字，“+”后续数字与包装单位记入备注。
-    /// 返回 nil 表示空格；(0, note) 表示纯备注/包装格。
-    static func splitCell(_ raw: String) -> (qty: Double, note: String)? {
+    /// 拆分单个格子：
+    /// - 「30」→ 30 斤
+    /// - 「30+40斤」→ 30 斤，备注「40斤」（界面显示为「（备注：40斤）」）
+    /// - 「30包」「2筐」「一捆」→ 30 包 / 2 筐 / 1 捆（按单位显示，不再当备注）
+    /// - 「补」→ 纯备注
+    /// 返回 nil 表示空格。
+    static func splitCell(_ raw: String) -> (qty: Double, note: String, unit: String)? {
         let s = raw.replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\r", with: " ")
             .trimmingCharacters(in: .whitespaces)
         if s.isEmpty { return nil }
 
+        // 整格就是「数量 + 包装单位」：30包、2筐、一捆、两箱
+        if let p = leadingPack(s) { return (p.qty, "", p.unit) }
+
         let digits = s.range(of: #"\d+(?:\.\d+)?"#, options: .regularExpression)
-        guard let first = digits else { return (0, s) }
+        guard let first = digits else { return (0, s, "") }
 
         let head = String(s[first])
         var rest = String(s[first.upperBound...])
         rest = rest.replacingOccurrences(of: #"^[\s\+/／]+"#, with: "", options: .regularExpression)
         rest = rest.trimmingCharacters(in: CharacterSet(charactersIn: "，,。."))
+        // 数字后面直接跟「斤」：不当作备注
+        if rest.hasPrefix("斤") { rest.removeFirst() }
+        rest = rest.trimmingCharacters(in: .whitespaces)
 
-        // 包装单位格：如“30包”“32箱”，整格作备注，不计斤
-        if let firstRest = rest.first, packUnits.contains(firstRest) {
-            return (0, s)
+        return (Double(head) ?? 0, rest, "")
+    }
+
+    /// 识别开头的「数量 + 包装单位」，支持阿拉伯数字与中文数字
+    private static func leadingPack(_ s: String) -> (qty: Double, unit: String)? {
+        let unitGroup = "(筐|捆|包|箱|袋|盒|提|扎|件|托)"
+        let arabic = "^(\\d+(?:\\.\\d+)?)\\s*" + unitGroup
+        if let m = s.range(of: arabic, options: .regularExpression) {
+            let token = String(s[m])
+            let unit = String(token.suffix(1))
+            let num = token.dropLast().trimmingCharacters(in: .whitespaces)
+            if let q = Double(num) { return (q, unit) }
         }
-        return (Double(head) ?? 0, rest)
+        let chinese = "^([一二两三四五六七八九十]{1,3})\\s*" + unitGroup
+        if let m = s.range(of: chinese, options: .regularExpression) {
+            let token = String(s[m])
+            let unit = String(token.suffix(1))
+            let cn = token.dropLast().trimmingCharacters(in: .whitespaces)
+            let q = Double(cnNumber(cn))
+            if q > 0 { return (q, unit) }
+        }
+        return nil
+    }
+
+    /// 中文数字转阿拉伯数字（一到九十九）
+    private static func cnNumber(_ s: String) -> Int {
+        let map: [Character: Int] = ["零":0,"一":1,"二":2,"两":2,"三":3,"四":4,
+                                     "五":5,"六":6,"七":7,"八":8,"九":9]
+        var total = 0, cur = 0
+        for ch in s {
+            if ch == "十" { total += (cur == 0 ? 1 : cur) * 10; cur = 0 }
+            else if let d = map[ch] { cur = d }
+        }
+        return total + cur
     }
 
     /// 从文本拆成二维矩阵：按换行分行，行内优先按制表符，其次按逗号/中文逗号分隔。

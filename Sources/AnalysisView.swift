@@ -37,13 +37,13 @@ struct AnalysisView: View {
 
     private var stallRank: [(name: String, qty: Double)] {
         var sums: [String: Double] = [:]
-        for d in days { for c in store.cells(on: d) { sums[c.stall, default: 0] += c.qty } }
+        for d in days { for c in store.cells(on: d) where c.unit.isEmpty { sums[c.stall, default: 0] += c.qty } }
         return sums.filter { $0.value > 0 }.map { (name: $0.key, qty: $0.value) }.sorted { $0.qty > $1.qty }
     }
 
     private var itemRank: [(name: String, qty: Double)] {
         var sums: [String: Double] = [:]
-        for d in days { for c in store.cells(on: d) { sums[c.item, default: 0] += c.qty } }
+        for d in days { for c in store.cells(on: d) where c.unit.isEmpty { sums[c.item, default: 0] += c.qty } }
         return sums.filter { $0.value > 0 }.map { (name: $0.key, qty: $0.value) }.sorted { $0.qty > $1.qty }
     }
 
@@ -63,18 +63,34 @@ struct AnalysisView: View {
 
                 if days.isEmpty {
                     Section {
-                        Text("该时间段还没有数据，先在「录入」填写或导入表格。")
+                        Text("该时间段还没有数据，先在「目录」填写或导入表格。")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }
                 } else {
-                    Section(header: Text("总览")) {
-                        summaryRow("总斤数", fmtQty(totalQty) + " 斤")
-                        summaryRow("日均", fmtQty(avgQty) + " 斤")
-                        summaryRow("有货天数", "\(days.count) 天")
-                        if let p = peak {
-                            summaryRow("峰值日", shortDay(p.day) + " · " + fmtQty(p.qty) + " 斤")
+                    Section {
+                        VStack(spacing: 10) {
+                            HStack(spacing: 10) {
+                                StatTile(title: "区间总斤数",
+                                         value: fmtQty(totalQty),
+                                         unit: "斤",
+                                         gradient: Theme.inkGradient)
+                                StatTile(title: "日均",
+                                         value: fmtQty(avgQty),
+                                         unit: "斤")
+                            }
+                            HStack(spacing: 10) {
+                                StatTile(title: "有货天数",
+                                         value: "\(days.count)",
+                                         unit: "天")
+                                StatTile(title: "峰值日",
+                                         value: peak.map { shortDay($0.day) } ?? "—",
+                                         unit: peak.map { fmtQty($0.qty) + "斤" } ?? "",
+                                         tint: Theme.amberDeep)
+                            }
                         }
+                        .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                        .listRowBackground(Color.clear)
                     }
 
                     if let d = dod {
@@ -83,15 +99,15 @@ struct AnalysisView: View {
                                 Text(shortDay(d.cur) + " 比 " + shortDay(d.prev))
                                 Spacer()
                                 Text((d.delta >= 0 ? "+" : "") + fmtQty(d.delta) + " 斤")
-                                    .font(.headline)
-                                    .foregroundColor(d.delta >= 0 ? .green : .red)
+                                    .font(Theme.num(17, weight: .semibold))
+                                    .foregroundColor(d.delta >= 0 ? Theme.jade : .red)
                             }
                             if let pct = d.pct {
                                 HStack {
                                     Text("变化幅度")
                                     Spacer()
                                     Text(String(format: "%+.1f%%", pct))
-                                        .foregroundColor(pct >= 0 ? .green : .red)
+                                        .foregroundColor(pct >= 0 ? Theme.jade : .red)
                                 }
                             }
                         }
@@ -148,7 +164,7 @@ struct AnalysisView: View {
             if let sel = selectedDay, let t = totals.first(where: { $0.day == sel }) {
                 Text(shortDay(t.day) + " · " + fmtQty(t.qty) + " 斤")
                     .font(.subheadline.bold())
-                    .foregroundColor(.orange)
+                    .foregroundColor(Theme.amberDeep)
             } else if let last = totals.last {
                 Text("最近：" + shortDay(last.day) + " · " + fmtQty(last.qty) + " 斤")
                     .font(.subheadline)
@@ -162,8 +178,13 @@ struct AnalysisView: View {
                     ForEach(totals, id: \.day) { t in
                         VStack(spacing: 2) {
                             Spacer(minLength: 0)
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(selectedDay == t.day ? Color.orange : Color.orange.opacity(0.6))
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(LinearGradient(
+                                    colors: selectedDay == t.day
+                                        ? [Theme.amberDeep, Theme.amber]
+                                        : [Theme.amber.opacity(0.40), Theme.amber.opacity(0.75)],
+                                    startPoint: .bottom,
+                                    endPoint: .top))
                                 .frame(width: colW,
                                        height: max(2, (geo.size.height - 16) * CGFloat(maxQ > 0 ? t.qty / maxQ : 0)))
                             Text(dayLabel(t.day))
@@ -190,8 +211,8 @@ struct AnalysisView: View {
             Text(title)
             Spacer()
             Text(value)
-                .font(.headline)
-                .foregroundColor(.orange)
+                .font(Theme.num(17, weight: .semibold))
+                .foregroundColor(Theme.amberDeep)
         }
     }
 
@@ -199,18 +220,24 @@ struct AnalysisView: View {
     private func barRow(_ name: String, _ qty: Double, _ maxQty: Double, _ share: Double?) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
-                Text(name).font(.subheadline)
+                Text(name).font(.subheadline.weight(.medium))
                 Spacer()
                 Text(fmtQty(qty) + " 斤" + (share.map { String(format: " · %.1f%%", $0) } ?? ""))
-                    .font(.caption)
+                    .font(Theme.num(13, weight: .medium))
                     .foregroundColor(.secondary)
             }
             GeometryReader { geo in
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(Color.orange.opacity(0.75))
-                    .frame(width: max(2, geo.size.width * CGFloat(maxQty > 0 ? qty / maxQty : 0)))
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.06))
+                        .frame(height: 7)
+                    Capsule()
+                        .fill(Theme.amberGradient)
+                        .frame(width: max(6, geo.size.width * CGFloat(maxQty > 0 ? qty / maxQty : 0)),
+                               height: 7)
+                }
             }
-            .frame(height: 6)
+            .frame(height: 7)
         }
         .padding(.vertical, 2)
     }
